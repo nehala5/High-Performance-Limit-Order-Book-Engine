@@ -25,6 +25,7 @@ A C++17 core model of a matching-engine order book with price-time priority. Bui
 - **Anomaly / Spoofing Detection** — large-order, rapid-cancellation, repetition, layering and price-manipulation rules over the order stream, with an explainable anomaly score
 - **Invariant Checker** — `validate()` asserts the book is always internally consistent and never crossed
 - **Event Stream** — typed event log (`OrderAdded`, `OrderFilled`, `OrderCancelled`, `OrderModified`, `OrderRejected`, `Trade`) for audit trail
+- **Web UI** — a browser dashboard over the live engine: depth ladder, order ticket, feed console, trade/order/event tables, and the analytics, microstructure and anomaly panels, all served by an in-tree HTTP server with no external dependencies
 
 ## Structure
 
@@ -52,14 +53,86 @@ test/test_microstructure.cpp  Microstructure metric tests
 test/test_anomaly.cpp      Spoofing detection tests
 ```
 
+Web UI (optional, self-contained):
+
+```
+include/json.h         Minimal JSON value, parser and writer
+include/http_server.h  Tiny HTTP/1.1 server interface
+src/http_server.cpp    Socket server (winsock / BSD sockets)
+include/web_app.h      REST API over one live engine session
+src/web_app.cpp        Route handlers and serializers
+include/web_ui_html.h  The dashboard, declared for embedding
+src/web_ui_html.cpp    The single-page dashboard, embedded verbatim
+src/web_main.cpp       webapp entry point (arg parsing + serve loop)
+```
+
 ## Build
 
 ```bash
 cmake -S . -B build
 cmake --build build
 .\build\demo.exe          # feature demo
+.\build\webapp.exe        # web UI at http://localhost:8080
 ctest --test-dir build    # run unit tests
 ```
+
+## Web UI
+
+`webapp` hosts a browser dashboard over one live engine session. Every
+mutating action is driven through the `Pipeline`, so the microstructure
+analyzer and the spoof detector see each operation exactly as they would from a
+real feed — the dashboards are never a separate code path from the engine.
+
+```bash
+.\build\webapp.exe                      # port 8080, symbol AAPL, tick 0.01
+.\build\webapp.exe --port 9000 --symbol BTC/USD --tick 0.5
+```
+
+Open <http://localhost:8080>. The page is embedded in the executable, so it
+runs from any working directory and needs nothing else on disk.
+
+What the dashboard does:
+
+- **Depth ladder** — L2 bid/ask levels with size bars, per-level order counts,
+  spread and mid at the touch, refreshed live.
+- **Order ticket** — LIMIT / MARKET, buy/sell, optional client order id. Every
+  submission returns the engine's execution outcome.
+- **Feed console** — paste any feed (`ADD` / `CANCEL` / `MODIFY` / `TRADE`
+  lines) and apply it line by line, including its malformed lines. **Load
+  Demo** resets the book and replays the sample session.
+- **Tables** — trades (with tape prints flagged), the full order set, and the
+  order-event record.
+- **Analytics / Microstructure / Anomaly** — the pipeline analytics, the
+  streaming microstructure metrics (with a mid/spread chart of the observation
+  series) and the detector's alerts, each decomposed into the signals that
+  produced it.
+- **Verify Replay** — rebuilds the book from its own command log and reports
+  whether the reconstruction is bit-identical.
+
+### API
+
+All endpoints are JSON; the server is exact-path routed and thread-per-connection.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET`  | `/` | the dashboard |
+| `GET`  | `/api/state` | book snapshot: BBO, mid, spread, depth, counters, invariants |
+| `GET`  | `/api/trades` | recent trades, prints included |
+| `GET`  | `/api/orders` | the order set, newest first |
+| `GET`  | `/api/events` | the order-event record |
+| `GET`  | `/api/analytics` | pipeline analytics |
+| `GET`  | `/api/microstructure` | current metrics plus a trimmed observation series |
+| `GET`  | `/api/anomaly` | detector counters and alerts |
+| `POST` | `/api/order` | `{side,type,price,qty,id}` → outcomes + state |
+| `POST` | `/api/cancel` | `{id}` |
+| `POST` | `/api/modify` | `{id,qty,price?}` |
+| `POST` | `/api/feed` | `{text}` — a whole feed blob |
+| `POST` | `/api/reset` | `{symbol,tick}` — start a fresh session |
+| `POST` | `/api/replay` | reconstruction check |
+
+The API is unauthenticated and binds `0.0.0.0`; it is a development dashboard,
+not a hardened service. Bind it behind a firewall or add a token before putting
+it anywhere reachable.
 
 ## Order lifecycle
 

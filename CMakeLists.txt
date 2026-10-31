@@ -15,12 +15,35 @@ add_library(orderbook
     src/pipeline.cpp
     src/microstructure.cpp
     src/anomaly.cpp
+    src/adaptive_market_maker.cpp
 )
 
 target_include_directories(orderbook PUBLIC include)
 
 add_executable(demo main.cpp)
 target_link_libraries(demo PRIVATE orderbook)
+
+add_executable(mm_demo src/mm_demo.cpp)
+target_link_libraries(mm_demo PRIVATE orderbook)
+
+# --- Web UI ---------------------------------------------------------------
+# A tiny in-tree HTTP server and the JSON API over the engine. No external
+# dependencies: winsock on Windows, BSD sockets elsewhere.
+find_package(Threads REQUIRED)
+
+add_library(webserver
+    src/http_server.cpp
+    src/web_app.cpp
+    src/web_ui_html.cpp
+)
+target_include_directories(webserver PUBLIC include)
+target_link_libraries(webserver PUBLIC orderbook Threads::Threads)
+if(WIN32)
+    target_link_libraries(webserver PUBLIC ws2_32)
+endif()
+
+add_executable(webapp src/web_main.cpp)
+target_link_libraries(webapp PRIVATE webserver)
 
 enable_testing()
 add_executable(test_book test/test_book.cpp)
@@ -38,3 +61,14 @@ add_test(NAME microstructure_tests COMMAND test_microstructure)
 add_executable(test_anomaly test/test_anomaly.cpp)
 target_link_libraries(test_anomaly PRIVATE orderbook)
 add_test(NAME anomaly_tests COMMAND test_anomaly)
+
+add_executable(test_market_maker test/test_market_maker.cpp)
+target_link_libraries(test_market_maker PRIVATE orderbook)
+add_test(NAME market_maker_tests COMMAND test_market_maker)
+
+add_executable(test_web test/test_web.cpp)
+target_link_libraries(test_web PRIVATE webserver)
+if(WIN32)
+    target_link_libraries(test_web PRIVATE ws2_32)
+endif()
+add_test(NAME web_tests COMMAND test_web)
