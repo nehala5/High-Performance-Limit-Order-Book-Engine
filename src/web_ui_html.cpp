@@ -162,7 +162,7 @@ const char* index_html = R"WEBUI(<!DOCTYPE html>
   <h1>Market Watch <span>&#9679;</span> Live Order Book</h1>
   <span class="pill"><span class="dot" id="conn"></span><span id="connTxt">connecting</span></span>
   <span class="spacer"></span>
-  <span class="pill">symbol <b id="hdSymbol">&mdash;</b></span>
+  <span class="pill">Active Stock: <b id="hdSymbol">&mdash;</b> <span id="hdName" class="accent" style="margin-left:4px;font-weight:600">Apple Inc.</span></span>
   <span class="pill">seq <b id="hdSeq">0</b></span>
   <button id="themeBtn" title="Toggle theme">Light/Dark</button>
   <label class="pill" style="cursor:pointer"><input type="checkbox" id="live" checked
@@ -197,18 +197,25 @@ const char* index_html = R"WEBUI(<!DOCTYPE html>
     </div>
   </section>
 
-  <!-- Depth ladder -->
+  <!-- Depth ladder & Cumulative Depth Mountain Chart -->
   <section class="panel">
-    <h2>Order Book Depth</h2>
+    <h2>Order Book Depth &amp; Mountain Chart &mdash; <span id="depthSymbolBadge" class="accent">AAPL (Apple Inc.)</span></h2>
     <div class="body">
+      <div style="margin-bottom:10px">
+        <canvas id="depthMountainChart" style="height:120px"></canvas>
+      </div>
       <div class="ladder" id="ladder"></div>
     </div>
   </section>
 
   <!-- Order ticket + controls -->
   <section class="panel">
-    <h2>Order Ticket &amp; Controls</h2>
+    <h2>Order Ticket &amp; Controls &mdash; <span id="ticketHeaderStock" class="accent">AAPL (Apple Inc.)</span></h2>
     <div class="body">
+      <div class="form-row" style="background:rgba(77,159,255,0.08);padding:6px 8px;border-radius:6px;border:1px solid rgba(77,159,255,0.25);margin-bottom:10px">
+        <label style="font-weight:700;color:var(--accent);width:85px">Select Share</label>
+        <select id="ticketStockSelect" style="font-weight:600;background:var(--panel2)"></select>
+      </div>
       <div class="form-row">
         <label>Side</label>
         <div class="seg" id="sideSeg">
@@ -223,10 +230,10 @@ const char* index_html = R"WEBUI(<!DOCTYPE html>
           <button data-type="MARKET">MARKET</button>
         </div>
       </div>
-      <div class="form-row"><label>Price</label><input type="number" id="inPrice" step="0.01" value="100.00"></div>
-      <div class="form-row"><label>Qty</label><input type="number" id="inQty" step="1" value="10"></div>
+      <div class="form-row"><label>Price ($)</label><input type="number" id="inPrice" step="0.01" value="175.40"></div>
+      <div class="form-row"><label>Shares</label><input type="number" id="inQty" step="1" value="10"></div>
       <div class="form-row"><label>Order id</label><input type="number" id="inId" step="1" placeholder="auto"></div>
-      <div class="btns"><button class="primary" id="placeBtn">Place Order</button></div>
+      <div class="btns"><button class="primary" id="placeBtn">Place BUY Order for AAPL</button></div>
 
       <h3 class="sec">Manage</h3>
       <div class="form-row"><label>Order id</label><input type="number" id="mId" step="1" placeholder="id"></div>
@@ -242,7 +249,7 @@ const char* index_html = R"WEBUI(<!DOCTYPE html>
 
   <!-- Session stats -->
   <section class="panel">
-    <h2>Market Snapshot</h2>
+    <h2>Market Snapshot &mdash; <span id="snapSymbolBadge" class="accent">AAPL</span></h2>
     <div class="body">
       <div class="kv" id="stats"></div>
       <h3 class="sec">5-Year Range &amp; Levels</h3>
@@ -259,12 +266,17 @@ const char* index_html = R"WEBUI(<!DOCTYPE html>
         <button id="replayBtn">Verify Replay</button>
         <button id="resetBtn">Reset</button>
       </div>
+      <h3 class="sec">Stress-Test Scenarios</h3>
+      <div class="btns" style="display:flex;flex-direction:column;gap:6px">
+        <button id="scenarioFlashCrash" class="sell" style="font-weight:600">⚡ Flash Crash &amp; Liquidity Drain</button>
+        <button id="scenarioLayering" class="buy" style="font-weight:600">🛡️ Layering / Spoof Attack</button>
+      </div>
     </div>
   </section>
 
   <!-- Adaptive market maker -->
   <section class="panel wide">
-    <h2>Adaptive Market Maker <span class="tag" id="mmStatus">stopped</span></h2>
+    <h2>Adaptive Market Maker &mdash; <span id="mmStockBadge" class="accent">AAPL (Apple Inc.)</span> <span class="tag" id="mmStatus">stopped</span></h2>
     <div class="body mm-wrap">
       <div class="mm-col">
         <div class="kv" id="mmStats"></div>
@@ -319,6 +331,60 @@ const char* index_html = R"WEBUI(<!DOCTYPE html>
     </div>
   </section>
 
+  <!-- Execution Risk & Liquidity Advisor -->
+  <section class="panel wide">
+    <h2>Execution Safety &amp; Liquidity Advisor &mdash; <span id="advisorStockBadge" class="accent">AAPL (Apple Inc.)</span> <span class="tag" id="advisorRegimeTag">Analyzing...</span></h2>
+    <div class="body mm-wrap">
+      <div class="mm-col">
+        <h3 class="sec" style="margin-top:0">Market Liquidity Assessment</h3>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:6px">Target Asset: <b id="advTargetStock" class="accent">AAPL &middot; Apple Inc.</b></div>
+        <div id="advisorSummary" style="font-size:13px;font-weight:600;margin-bottom:6px">Loading liquidity assessment...</div>
+        <div id="advisorGuidance" style="font-size:12px;color:var(--muted);margin-bottom:12px;line-height:1.4"></div>
+        <div class="kv" id="advisorMetrics"></div>
+      </div>
+      <div class="mm-col">
+        <h3 class="sec" style="margin-top:0">Pre-Trade Slippage Simulator</h3>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:6px">Simulating Order for: <b id="simTargetStock" class="accent">AAPL &middot; Apple Inc.</b></div>
+        <div style="display:flex;gap:6px;align-items:center;margin-bottom:10px;flex-wrap:wrap">
+          <select id="simSide" style="padding:5px 8px;font-size:12px;background:var(--input);border:1px solid var(--border);color:var(--text);border-radius:4px">
+            <option value="BUY">BUY</option>
+            <option value="SELL">SELL</option>
+          </select>
+          <input type="number" id="simQty" value="500" step="50" min="1" placeholder="Quantity" style="padding:5px 8px;width:90px;font-size:12px;background:var(--input);border:1px solid var(--border);color:var(--text);border-radius:4px">
+          <button class="primary" id="simBtn" style="padding:5px 10px">Simulate Execution</button>
+        </div>
+        <div id="simResult" style="padding:10px;background:var(--panel2);border:1px solid var(--border);border-radius:8px;font-size:12px">
+          <div style="color:var(--muted)">Enter order quantity and click <b>Simulate Execution</b> to evaluate expected slippage for this share.</div>
+        </div>
+      </div>
+      <div class="mm-col">
+        <h3 class="sec" style="margin-top:0">Smart Order Slicer (TWAP / Iceberg)</h3>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:6px">Execution Asset: <b id="slicerTargetStock" class="accent">AAPL &middot; Apple Inc.</b></div>
+        <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px">
+          <div style="display:flex;gap:6px">
+            <select id="slicerStrat" style="flex:1;padding:5px 6px;font-size:12px;background:var(--input);border:1px solid var(--border);color:var(--text);border-radius:4px">
+              <option value="ICEBERG">Iceberg (Hidden Size)</option>
+              <option value="TWAP">TWAP (Time Sliced)</option>
+              <option value="ADAPTIVE">Adaptive (Depth Guard)</option>
+            </select>
+            <select id="slicerSide" style="width:70px;padding:5px 6px;font-size:12px;background:var(--input);border:1px solid var(--border);color:var(--text);border-radius:4px">
+              <option value="BUY">BUY</option>
+              <option value="SELL">SELL</option>
+            </select>
+          </div>
+          <div style="display:flex;gap:6px">
+            <input type="number" id="slicerTotalQty" value="1500" step="100" placeholder="Total Qty" style="flex:1;padding:5px 6px;font-size:12px;background:var(--input);border:1px solid var(--border);color:var(--text);border-radius:4px">
+            <input type="number" id="slicerSliceQty" value="100" step="10" placeholder="Slice Qty" style="flex:1;padding:5px 6px;font-size:12px;background:var(--input);border:1px solid var(--border);color:var(--text);border-radius:4px">
+          </div>
+          <button class="primary" id="slicerLaunchBtn" style="padding:6px">Launch Algorithmic Slicer</button>
+        </div>
+        <div id="slicerOrders" style="max-height:160px;overflow-y:auto;font-size:12px">
+          <div class="muted">no active parent sliced orders</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <!-- Tabbed data -->
   <section class="panel wide">
     <div class="tabs" id="tabs">
@@ -357,6 +423,91 @@ const $ = id => document.getElementById(id);
 const fmt = (n, d = 2) => (n === null || n === undefined || Number.isNaN(n)) ? "\u2014"
   : Number(n).toLocaleString(undefined, {minimumFractionDigits:d, maximumFractionDigits:d});
 const esc = s => String(s ?? "").replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+
+function getStockInfo(sym) {
+  return WATCH.find(w => w.sym === sym) || {sym: sym, name: sym, base: 100.00};
+}
+
+function updateStockLabels(sym) {
+  const stock = getStockInfo(sym);
+  const fullName = stock.sym + " (" + stock.name + ")";
+  const labelText = stock.sym + " \u00B7 " + stock.name;
+  if ($("hdSymbol")) $("hdSymbol").textContent = stock.sym;
+  if ($("hdName")) $("hdName").textContent = stock.name;
+  if ($("ticketHeaderStock")) $("ticketHeaderStock").textContent = fullName;
+  if ($("ticketStockSelect") && $("ticketStockSelect").value !== sym) {
+    $("ticketStockSelect").value = sym;
+  }
+  if ($("placeBtn")) {
+    $("placeBtn").textContent = "Place " + side + " Order for " + stock.sym;
+  }
+  if ($("advisorStockBadge")) $("advisorStockBadge").textContent = fullName;
+  if ($("advTargetStock")) $("advTargetStock").textContent = labelText;
+  if ($("simTargetStock")) $("simTargetStock").textContent = labelText;
+  if ($("slicerTargetStock")) $("slicerTargetStock").textContent = labelText;
+  if ($("depthSymbolBadge")) $("depthSymbolBadge").textContent = fullName;
+  if ($("snapSymbolBadge")) $("snapSymbolBadge").textContent = stock.sym;
+  if ($("mmStockBadge")) $("mmStockBadge").textContent = fullName;
+}
+
+function populateStockSelector() {
+  const sel = $("ticketStockSelect");
+  if (!sel) return;
+  sel.innerHTML = WATCH.map(w =>
+    `<option value="${esc(w.sym)}">${esc(w.sym)} &mdash; ${esc(w.name)} ($${w.base.toFixed(2)})</option>`
+  ).join("");
+  sel.value = currentSymbol;
+  sel.onchange = () => selectStock(sel.value, true);
+}
+
+async function selectStock(sym, seedDepth = true) {
+  currentSymbol = sym;
+  const stock = getStockInfo(sym);
+  updateStockLabels(sym);
+
+  const box = $("watchlist");
+  if (box) {
+    box.querySelectorAll('.watch-item').forEach(x => {
+      if (x.getAttribute('data-sym') === sym) x.classList.add('active');
+      else x.classList.remove('active');
+    });
+  }
+
+  const w = watchState.find(x => x.sym === sym);
+  const baseP = (w && w.price) ? w.price : stock.base;
+  if ($("inPrice")) $("inPrice").value = baseP.toFixed(2);
+
+  try {
+    await post("/api/reset", {symbol: sym, tick: 0.01});
+    if (seedDepth) {
+      const p = Math.round(baseP * 100) / 100;
+      const qtys = [25, 50, 100, 200, 350, 500, 800, 1200, 1800, 2500];
+      const lines = [];
+      for (let i = 0; i < 10; ++i) {
+        const askP = (p + 0.02 * (i + 1)).toFixed(2);
+        const bidP = (p - 0.02 * (i + 1)).toFixed(2);
+        lines.push(`ADD SELL LIMIT ${askP} ${qtys[i]} ${201 + i}`);
+        lines.push(`ADD BUY LIMIT ${bidP} ${qtys[i]} ${101 + i}`);
+      }
+      await post("/api/feed", {text: lines.join("\n")});
+    }
+    await tick();
+  } catch (e) {
+    console.error("Stock switch error:", e);
+  }
+
+  if (w && w.year5 && $("historyPanel")) {
+    $("histSym").textContent = w.sym + ' - ' + w.name;
+    $("histHigh").textContent = '$' + fmt(w.year5.high);
+    $("histLow").textContent = '$' + fmt(w.year5.low);
+    $("histOpen").textContent = '$' + fmt(w.year5.open);
+    $("histClose").textContent = '$' + fmt(w.year5.close);
+    $("histMA50").textContent = '$' + fmt(w.year5.ma50);
+    $("histMA200").textContent = '$' + fmt(w.year5.ma200);
+    drawHistory(w);
+    $("historyPanel").style.display = 'block';
+  }
+}
 
 function initTheme(){
   const t = localStorage.getItem('ob_theme') || 'dark';
@@ -434,7 +585,7 @@ function log(html, cls) {
 function renderState(st) {
   S = st;
   currentSymbol = st.symbol || currentSymbol;
-  $("hdSymbol").textContent = st.symbol;
+  updateStockLabels(currentSymbol);
   $("hdSeq").textContent = st.seq;
   renderLadder(st);
   renderWatch();
@@ -543,24 +694,8 @@ function renderWatch(){
   }).join('');
   box.querySelectorAll('.watch-item').forEach(el=>{
     el.onclick = ()=>{
-      currentSymbol = el.getAttribute('data-sym');
-      box.querySelectorAll('.watch-item').forEach(x=>x.classList.remove('active'));
-      el.classList.add('active');
-      fetch('/api/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({symbol: currentSymbol, tick: 0.01})}).then(()=>{ tick(); renderWatch(); });
-      const w = watchState.find(x=>x.sym===currentSymbol);
-      if(w && w.year5){
-        $("histSym").textContent = w.sym + ' - ' + w.name;
-        $("histHigh").textContent = '$' + fmt(w.year5.high);
-        $("histLow").textContent = '$' + fmt(w.year5.low);
-        $("histOpen").textContent = '$' + fmt(w.year5.open);
-        $("histClose").textContent = '$' + fmt(w.year5.close);
-        $("histMA50").textContent = '$' + fmt(w.year5.ma50);
-        $("histMA200").textContent = '$' + fmt(w.year5.ma200);
-        drawHistory(w);
-        $("historyPanel").style.display = 'block';
-      } else if($("historyPanel")) {
-        $("historyPanel").style.display = 'none';
-      }
+      const sym = el.getAttribute('data-sym');
+      selectStock(sym, true);
     };
   });
   const w0 = watchState.find(x=>x.sym===currentSymbol) || watchState[0];
@@ -577,7 +712,90 @@ function renderWatch(){
   }
 }
 
+function drawDepthMountainChart(st) {
+  const cv = $("depthMountainChart");
+  if (!cv) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth, h = cv.clientHeight;
+  cv.width = w * dpr; cv.height = h * dpr;
+  const g = cv.getContext("2d");
+  g.scale(dpr, dpr);
+  g.clearRect(0, 0, w, h);
+
+  if (!st.bids.length && !st.asks.length) {
+    g.fillStyle = "#7d8798"; g.font = "11px monospace";
+    g.fillText("depth chart builds as orders rest", 12, h / 2);
+    return;
+  }
+
+  let cumBid = 0;
+  const bidPts = [];
+  for (const b of st.bids) {
+    cumBid += b.qty;
+    bidPts.push({price: b.price, cum: cumBid});
+  }
+
+  let cumAsk = 0;
+  const askPts = [];
+  for (const a of st.asks) {
+    cumAsk += a.qty;
+    askPts.push({price: a.price, cum: cumAsk});
+  }
+
+  const maxCum = Math.max(1, cumBid, cumAsk);
+  const midX = w / 2;
+
+  if (bidPts.length) {
+    g.beginPath();
+    g.moveTo(midX, h - 16);
+    bidPts.forEach((p, i) => {
+      const x = midX - ((i + 1) / bidPts.length) * (midX - 10);
+      const y = h - 16 - (p.cum / maxCum) * (h - 32);
+      g.lineTo(x, y);
+    });
+    const lastX = midX - (midX - 10);
+    g.lineTo(lastX, h - 16);
+    g.closePath();
+    const gradB = g.createLinearGradient(0, 0, 0, h);
+    gradB.addColorStop(0, "rgba(38,194,129,0.4)");
+    gradB.addColorStop(1, "rgba(38,194,129,0.05)");
+    g.fillStyle = gradB;
+    g.fill();
+    g.strokeStyle = "#26c281";
+    g.lineWidth = 1.5;
+    g.stroke();
+  }
+
+  if (askPts.length) {
+    g.beginPath();
+    g.moveTo(midX, h - 16);
+    askPts.forEach((p, i) => {
+      const x = midX + ((i + 1) / askPts.length) * (midX - 10);
+      const y = h - 16 - (p.cum / maxCum) * (h - 32);
+      g.lineTo(x, y);
+    });
+    const lastX = midX + (midX - 10);
+    g.lineTo(lastX, h - 16);
+    g.closePath();
+    const gradA = g.createLinearGradient(0, 0, 0, h);
+    gradA.addColorStop(0, "rgba(255,92,108,0.4)");
+    gradA.addColorStop(1, "rgba(255,92,108,0.05)");
+    g.fillStyle = gradA;
+    g.fill();
+    g.strokeStyle = "#ff5c6c";
+    g.lineWidth = 1.5;
+    g.stroke();
+  }
+
+  g.fillStyle = "#7d8798"; g.font = "10px monospace";
+  g.fillText(currentSymbol + " Bids (" + cumBid.toLocaleString() + ")", 10, 12);
+  g.fillText(currentSymbol + " Asks (" + cumAsk.toLocaleString() + ")", w - 140, 12);
+  g.fillStyle = "#4d9fff";
+  g.fillText(currentSymbol + " Mid " + (st.mid ? "$" + fmt(st.mid) : "--"), midX - 35, h - 4);
+}
+
 function renderLadder(st) {
+  drawDepthMountainChart(st);
   const maxQ = Math.max(1, ...st.bids.map(l => l.qty), ...st.asks.map(l => l.qty));
   const askRows = [...st.asks].reverse();   // best ask nearest the mid
   let html = "";
@@ -589,7 +807,7 @@ function renderLadder(st) {
       <span class="bar ask" style="width:${w}%;left:auto;right:0"></span></div>`;
   }
   html += `<div class="midrow"><span class="muted">spread <b class="amber">${fmt(st.spread)}</b></span>
-    <span class="muted">mid <b class="accent">${fmt(st.mid)}</b></span></div>`;
+    <span class="muted"><b class="accent">${esc(currentSymbol)}</b> mid <b class="accent">$${fmt(st.mid)}</b></span></div>`;
   for (const l of st.bids) {
     const w = (l.qty / maxQ * 100);
     html += `<div class="lrow"><span class="px green">${fmt(l.price)}</span>
@@ -919,8 +1137,8 @@ function reportOutcome(o) {
   if (!o.parsed) return log(`<span class="red">malformed: ${esc(o.error)}</span>`);
   const cls = o.applied ? "green" : "red";
   const tail = o.applied ? "" : ` <span class="red">${esc(o.error)}</span>`;
-  const filled = o.filled_qty ? ` filled ${o.filled_qty}${o.avg_price?` @ ${fmt(o.avg_price)}`:""}` : "";
-  log(`<span class="${cls}">${o.type} #${o.order_id}</span> ${o.status}`
+  const filled = o.filled_qty ? ` filled ${o.filled_qty} shares of ${esc(currentSymbol)}${o.avg_price?` @ $${fmt(o.avg_price)}`:""}` : "";
+  log(`<span class="${cls}">${o.type} [${esc(currentSymbol)}] #${o.order_id}</span> ${o.status}`
     + `${filled} leaves ${o.leaves_qty}${tail}`);
   if(o.order_id && o.applied && o.type === 'ADD') {
     const mid = $("mId");
@@ -941,9 +1159,10 @@ async function applyFeed() {
 }
 async function resetBook() {
   try {
-    const r = await post("/api/reset", {symbol: S ? S.symbol : "AAPL", tick: S ? S.tick : 0.01});
+    const sym = currentSymbol || (S ? S.symbol : "AAPL");
+    const r = await post("/api/reset", {symbol: sym, tick: S ? S.tick : 0.01});
     renderState(r.state); $("log").innerHTML = ""; refreshTabSoon();
-    log(`<span class="accent">book reset</span>`);
+    log(`<span class="accent">book reset for ${esc(sym)}</span>`);
     await refreshMM();
   } catch (e) { log(`<span class="red">${esc(e.message)}</span>`); }
 }
@@ -1036,6 +1255,137 @@ async function applyMMConfig() {
 let tabTimer = null;
 function refreshTabSoon() { clearTimeout(tabTimer); tabTimer = setTimeout(renderTab, 60); }
 
+async function refreshAdvisor() {
+  try {
+    const adv = await api("/api/advisor/regime");
+    const sym = adv.symbol || currentSymbol;
+    const stock = getStockInfo(sym);
+    const tag = $("advisorRegimeTag");
+    if (tag) {
+      tag.textContent = adv.regime;
+      tag.className = "tag " + (adv.regime === "DEEP" ? "green" : (adv.regime === "SHALLOW" || adv.regime === "DEPLETED") ? "red" : "amber");
+    }
+    if ($("advisorStockBadge")) $("advisorStockBadge").textContent = stock.sym + " (" + stock.name + ")";
+    if ($("advTargetStock")) $("advTargetStock").textContent = stock.sym + " \u00B7 " + stock.name;
+    if ($("simTargetStock")) $("simTargetStock").textContent = stock.sym + " \u00B7 " + stock.name;
+    if ($("slicerTargetStock")) $("slicerTargetStock").textContent = stock.sym + " \u00B7 " + stock.name;
+    if ($("advisorSummary")) $("advisorSummary").textContent = `[${stock.sym} - ${stock.name}] ${adv.summary}`;
+    if ($("advisorGuidance")) $("advisorGuidance").textContent = adv.guidance;
+    if ($("advisorMetrics")) {
+      const rows = [
+        ["Asset", stock.sym + " (" + stock.name + ")"],
+        ["Regime", adv.regime],
+        ["Total Bid Depth", Number(adv.total_bid_depth).toLocaleString()],
+        ["Total Ask Depth", Number(adv.total_ask_depth).toLocaleString()],
+        ["Depth Near Mid", Number(adv.depth_near_mid).toLocaleString()],
+        ["Depth Imbalance", (adv.depth_imbalance * 100).toFixed(1) + "%"],
+        ["Spread", fmt(adv.spread)],
+        ["Bid Void", adv.bid_void_detected ? "YES (Warning)" : "None"],
+        ["Ask Void", adv.ask_void_detected ? "YES (Warning)" : "None"]
+      ];
+      $("advisorMetrics").innerHTML = rows.map(([k,v]) => `<div class="k">${k}</div><div class="v">${v}</div>`).join("");
+    }
+  } catch (e) {}
+}
+
+async function runSimulator() {
+  const side = $("simSide").value;
+  const qty = Number($("simQty").value || 0);
+  if (!qty || qty <= 0) return;
+  const box = $("simResult");
+  const stock = getStockInfo(currentSymbol);
+  box.innerHTML = `<div class="muted">Simulating book walk for ${esc(stock.name)} (${esc(currentSymbol)})...</div>`;
+  try {
+    const r = await post("/api/advisor/estimate", {side, qty});
+    const riskCls = r.risk_level === "LOW" ? "green" : r.risk_level === "MODERATE" ? "amber" : "red";
+    box.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <span>Simulated <b>${esc(r.side)} ${r.requested_qty.toLocaleString()} shares of ${esc(stock.name)} (${esc(currentSymbol)})</b></span>
+        <span class="tag ${riskCls}">${esc(r.risk_level)} RISK</span>
+      </div>
+      <div style="margin-bottom:8px;padding:8px;background:rgba(255,255,255,0.02);border:1px solid var(--border);border-radius:6px;line-height:1.4">
+        <b>Advice for ${esc(stock.name)}:</b> ${esc(r.advice)}
+      </div>
+      <div class="kv" style="grid-template-columns:1fr 1fr;gap:4px">
+        <div class="k">Expected VWAP</div><div class="v accent">$${fmt(r.expected_vwap)}</div>
+        <div class="k">Touch Price</div><div class="v">$${fmt(r.best_price)}</div>
+        <div class="k">Slippage</div><div class="v ${riskCls}">$${fmt(r.slippage_pts)} (${fmt(r.slippage_ticks, 1)} ticks / ${fmt(r.slippage_pct, 2)}%)</div>
+        <div class="k">Levels Swept</div><div class="v">${r.levels_swept}</div>
+        <div class="k">Worst Fill Price</div><div class="v">$${fmt(r.worst_price)}</div>
+        <div class="k">Depth Consumed</div><div class="v">${fmt(r.depth_consumed_pct, 1)}%</div>
+      </div>
+    `;
+  } catch (e) {
+    box.innerHTML = `<div class="red">${esc(e.message)}</div>`;
+  }
+}
+
+async function refreshSlicer() {
+  try {
+    const {orders} = await api("/api/slicer/orders");
+    const box = $("slicerOrders");
+    if (!orders || !orders.length) {
+      box.innerHTML = `<div class="muted">no active parent sliced orders</div>`;
+      return;
+    }
+    box.innerHTML = orders.map(o => {
+      const pct = o.total_qty ? Math.round((o.filled_qty / o.total_qty) * 100) : 0;
+      const statusCls = o.status === "COMPLETED" ? "green" : o.status === "ACTIVE" ? "accent" : "amber";
+      const sym = o.symbol || currentSymbol;
+      const st = getStockInfo(sym);
+      return `
+        <div style="padding:6px;background:var(--panel);border:1px solid var(--border);border-radius:6px;margin-bottom:5px">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px">
+            <span><b>#${o.id} ${esc(o.strategy)}</b> (${esc(o.side)} <b>${esc(sym)}</b> &middot; ${esc(st.name)})</span>
+            <span class="tag ${statusCls}">${esc(o.status)}</span>
+          </div>
+          <div style="background:var(--track);border-radius:3px;height:6px;overflow:hidden;margin-bottom:4px">
+            <div style="background:var(--green);width:${pct}%;height:100%"></div>
+          </div>
+          <div style="display:flex;justify-content:space-between;color:var(--muted);font-size:11px">
+            <span>Filled: ${o.filled_qty.toLocaleString()} / ${o.total_qty.toLocaleString()} ${esc(sym)} (${pct}%)</span>
+            <span>VWAP: $${fmt(o.avg_fill_price || o.benchmark_touch_price)}</span>
+          </div>
+        </div>
+      `;
+    }).join("");
+  } catch (e) {}
+}
+
+async function launchSlicer() {
+  const strategy = $("slicerStrat").value;
+  const side = $("slicerSide").value;
+  const total_qty = Number($("slicerTotalQty").value || 0);
+  const slice_qty = Number($("slicerSliceQty").value || 0);
+  if (!total_qty || total_qty <= 0) return;
+  try {
+    await post("/api/slicer/submit", {strategy, side, total_qty, slice_qty, limit_price: 0.0});
+    await post("/api/slicer/tick", {});
+    await tick();
+    await refreshSlicer();
+  } catch (e) {
+    alert("Slicer launch error: " + e.message);
+  }
+}
+
+async function triggerFlashCrash() {
+  try {
+    await post("/api/scenario/flash-crash", {});
+    await tick();
+  } catch (e) {
+    alert("Flash crash error: " + e.message);
+  }
+}
+
+async function triggerLayeringAttack() {
+  try {
+    await post("/api/scenario/layering-attack", {});
+    await tick();
+  } catch (e) {
+    alert("Layering attack error: " + e.message);
+  }
+}
+
 async function tick() {
   if (tickBusy) return;
   tickBusy = true;
@@ -1052,6 +1402,9 @@ async function tick() {
       renderMM(r.market_maker);
     }
     renderTab();
+    await refreshAdvisor();
+    await post("/api/slicer/tick", {});
+    await refreshSlicer();
   } catch (e) {
     $("conn").classList.remove("on"); $("connTxt").textContent = "offline";
   } finally {
@@ -1065,6 +1418,17 @@ $("sideSeg").addEventListener("click", e => {
   side = b.dataset.side;
   [...$("sideSeg").children].forEach(x => x.classList.remove("active","buy","sell"));
   b.classList.add("active", side.toLowerCase());
+  if ($("placeBtn")) {
+    const stock = getStockInfo(currentSymbol);
+    $("placeBtn").textContent = "Place " + side + " Order for " + stock.sym;
+    if (side === "SELL") {
+      $("placeBtn").classList.remove("primary");
+      $("placeBtn").classList.add("sell");
+    } else {
+      $("placeBtn").classList.remove("sell");
+      $("placeBtn").classList.add("primary");
+    }
+  }
 });
 $("typeSeg").addEventListener("click", e => {
   const b = e.target.closest("button"); if (!b) return;
@@ -1088,6 +1452,10 @@ $("demoBtn").onclick = loadDemo;
 $("resetBtn").onclick = resetBook;
 $("replayBtn").onclick = verifyReplay;
 $("refreshBtn").onclick = tick;
+$("simBtn").onclick = runSimulator;
+$("slicerLaunchBtn").onclick = launchSlicer;
+$("scenarioFlashCrash").onclick = triggerFlashCrash;
+$("scenarioLayering").onclick = triggerLayeringAttack;
 $("mmStart").onclick = () => mmAction("/api/mm/start", "market maker started");
 $("mmStop").onclick = () => mmAction("/api/mm/stop", "market maker stopped");
 $("mmStep").onclick = () => mmAction("/api/mm/tick", "quote refresh");
@@ -1095,7 +1463,8 @@ $("mmReset").onclick = () => mmAction("/api/mm/reset", "market maker reset");
 $("mmApply").onclick = applyMMConfig;
 
 setInterval(() => { if ($("live").checked) tick(); }, 2000);
-tick();
+populateStockSelector();
+selectStock("AAPL", true);
 </script>
 </body>
 </html>

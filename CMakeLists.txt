@@ -16,6 +16,9 @@ add_library(orderbook
     src/microstructure.cpp
     src/anomaly.cpp
     src/adaptive_market_maker.cpp
+    src/nl_summarizer.cpp
+    src/execution_advisor.cpp
+    src/order_slicer.cpp
 )
 
 target_include_directories(orderbook PUBLIC include)
@@ -25,6 +28,9 @@ target_link_libraries(demo PRIVATE orderbook)
 
 add_executable(mm_demo src/mm_demo.cpp)
 target_link_libraries(mm_demo PRIVATE orderbook)
+
+add_executable(summarizer_demo src/summarizer_demo.cpp)
+target_link_libraries(summarizer_demo PRIVATE orderbook)
 
 # --- Web UI ---------------------------------------------------------------
 # A tiny in-tree HTTP server and the JSON API over the engine. No external
@@ -72,3 +78,15 @@ if(WIN32)
     target_link_libraries(test_web PRIVATE ws2_32)
 endif()
 add_test(NAME web_tests COMMAND test_web)
+
+add_executable(test_nl_summarizer test/test_nl_summarizer.cpp)
+target_link_libraries(test_nl_summarizer PRIVATE orderbook)
+add_test(NAME nl_summarizer_tests COMMAND test_nl_summarizer)
+
+add_executable(test_execution_advisor test/test_execution_advisor.cpp)
+target_link_libraries(test_execution_advisor PRIVATE orderbook)
+add_test(NAME execution_advisor_tests COMMAND test_execution_advisor)
+
+add_executable(test_order_slicer test/test_order_slicer.cpp)
+target_link_libraries(test_order_slicer PRIVATE orderbook)
+add_test(NAME order_slicer_tests COMMAND test_order_slicer)

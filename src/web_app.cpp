@@ -5,6 +5,8 @@
 #include "microstructure.h"
 #include "anomaly.h"
 #include "adaptive_market_maker.hpp"
+#include "execution_advisor.hpp"
+#include "order_slicer.hpp"
 #include "json.h"
 #include "web_ui_html.h"
 
@@ -69,6 +71,7 @@ struct AppState {
     bool                                    mm_running = false;
     std::unique_ptr<EngineSignalSource>     mm_signals;
     std::unique_ptr<AdaptiveMarketMaker>    mm;
+    std::unique_ptr<OrderSlicer>            slicer;
 
     AppState(std::string sym, double t) {
         mm_cfg.tick_size = 0.0;       // follow the book's tick
@@ -105,6 +108,7 @@ struct AppState {
 
         mm_cfg.tick_size = 0.0;
         rebuild_mm();
+        slicer = std::make_unique<OrderSlicer>();
     }
 };
 
@@ -536,7 +540,13 @@ json::Value mm_of(const AppState& s) {
 // market maker's accounting if it hit one of the agent's resting quotes.
 void account_fills(AppState& s, const Pipeline::Outcome& o) {
     for (const auto& t : o.trades) {
-        if (t.passive_id != 0) s.mm->on_fill(Fill{t.passive_id, t.price, t.qty});
+        if (t.passive_id != 0) {
+            s.mm->on_fill(Fill{t.passive_id, t.price, t.qty});
+            if (s.slicer) s.slicer->on_fill(t.passive_id, t.qty, t.price);
+        }
+        if (t.aggressor_id != 0 && s.slicer) {
+            s.slicer->on_fill(t.aggressor_id, t.qty, t.price);
+        }
     }
 }
 
@@ -989,5 +999,239 @@ void register_web_app(HttpServer& server, std::string symbol, double tick_size) 
     });
     server.post("/api/replay", [state](const HttpRequest& req, HttpResponse& res) {
         handle_replay(*state, req, res);
+    });
+
+    server.get("/api/advisor/regime", [state](const HttpRequest&, HttpResponse& res) {
+        std::lock_guard<std::mutex> lock(state->mu);
+        AdvisorConfig cfg;
+        cfg.tick_size = state->tick > 0 ? state->tick : 0.01;
+        ExecutionAdvisor advisor(cfg);
+        auto json_val = advisor.assess_market(*state->book).to_json();
+        json_val.set("symbol", state->symbol);
+        res.json(json::dump(json_val));
+    });
+
+    server.post("/api/advisor/estimate", [state](const HttpRequest& req, HttpResponse& res) {
+        bool parsed = false;
+        json::Value body = json::parse(req.body, &parsed);
+        if (!parsed || !body.is_object()) {
+            res.status = 400;
+            res.json("{\"error\":\"expected JSON object\"}");
+            return;
+        }
+        std::string side_str = upper(body["side"].as_string());
+        OrderSide side = (side_str == "SELL" ? OrderSide::SELL : OrderSide::BUY);
+        Quantity qty = static_cast<Quantity>(body["qty"].as_number());
+        if (qty == 0) qty = 100;
+
+        std::lock_guard<std::mutex> lock(state->mu);
+        AdvisorConfig cfg;
+        cfg.tick_size = state->tick > 0 ? state->tick : 0.01;
+        ExecutionAdvisor advisor(cfg);
+        auto json_val = advisor.estimate_execution(*state->book, side, qty).to_json();
+        json_val.set("symbol", state->symbol);
+        res.json(json::dump(json_val));
+    });
+
+    // --- Slicer Endpoints ---
+    server.get("/api/slicer/orders", [state](const HttpRequest&, HttpResponse& res) {
+        std::lock_guard<std::mutex> lock(state->mu);
+        json::Value o = json::Value::object();
+        o.set("orders", state->slicer ? state->slicer->to_json() : json::Value::array());
+        res.json(json::dump(o));
+    });
+
+    server.post("/api/slicer/submit", [state](const HttpRequest& req, HttpResponse& res) {
+        bool parsed = false;
+        json::Value body = json::parse(req.body, &parsed);
+        if (!parsed || !body.is_object()) {
+            res.status = 400;
+            res.json("{\"error\":\"expected JSON object\"}");
+            return;
+        }
+
+        std::lock_guard<std::mutex> lock(state->mu);
+        ParentOrder p;
+        p.symbol = state->symbol;
+        std::string side_str = upper(body["side"].as_string());
+        p.side = (side_str == "SELL" ? OrderSide::SELL : OrderSide::BUY);
+        p.total_qty = static_cast<Quantity>(body["total_qty"].as_number());
+        p.slice_qty = static_cast<Quantity>(body["slice_qty"].as_number());
+        if (p.slice_qty == 0) p.slice_qty = std::max<Quantity>(10, p.total_qty / 10);
+        p.limit_price = body["limit_price"].as_number();
+
+        std::string strat = upper(body["strategy"].as_string());
+        if (strat == "TWAP") p.strategy = SliceStrategy::TWAP;
+        else if (strat == "ADAPTIVE" || strat == "ADAPTIVE_DEPTH") p.strategy = SliceStrategy::ADAPTIVE_DEPTH;
+        else p.strategy = SliceStrategy::ICEBERG;
+
+        if (body.has("interval_ms") && body["interval_ms"].as_number() > 0) {
+            p.interval_us = static_cast<uint64_t>(body["interval_ms"].as_number() * 1000.0);
+        }
+
+        auto snap = state->book->depth(1);
+        if (p.side == OrderSide::BUY && snap.best_ask) p.benchmark_touch_price = *snap.best_ask;
+        else if (p.side == OrderSide::SELL && snap.best_bid) p.benchmark_touch_price = *snap.best_bid;
+
+        uint64_t pid = state->slicer->submit_parent(p);
+
+        AdvisorConfig adv_cfg;
+        adv_cfg.tick_size = state->tick > 0 ? state->tick : 0.01;
+        ExecutionAdvisor advisor(adv_cfg);
+        auto liq = advisor.assess_market(*state->book);
+        auto actions = state->slicer->on_timer(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count(), liq);
+
+        for (const auto& a : actions) {
+            std::string line;
+            if (a.action == ChildActionType::ADD_MARKET) {
+                line = "ADD " + std::string(a.side == OrderSide::BUY ? "BUY" : "SELL") + " MARKET " +
+                       std::to_string(a.qty) + " " + std::to_string(a.child_id);
+            } else if (a.action == ChildActionType::ADD_LIMIT) {
+                line = "ADD " + std::string(a.side == OrderSide::BUY ? "BUY" : "SELL") + " LIMIT " +
+                       num(a.price) + " " + std::to_string(a.qty) + " " + std::to_string(a.child_id);
+            }
+            if (!line.empty()) {
+                auto out = state->pipe->submit_line(line);
+                account_fills(*state, out);
+            }
+        }
+
+        json::Value res_obj = json::Value::object();
+        res_obj.set("parent_id", static_cast<long long>(pid));
+        res_obj.set("status", "ACTIVE");
+        res_obj.set("actions_emitted", static_cast<long long>(actions.size()));
+        res_obj.set("state", state_of(*state));
+        res.json(json::dump(res_obj));
+    });
+
+    server.post("/api/slicer/cancel", [state](const HttpRequest& req, HttpResponse& res) {
+        bool parsed = false;
+        json::Value body = json::parse(req.body, &parsed);
+        uint64_t pid = static_cast<uint64_t>(body["parent_id"].as_number());
+
+        std::lock_guard<std::mutex> lock(state->mu);
+        std::vector<ChildOrderAction> cancel_actions;
+        bool ok = state->slicer ? state->slicer->cancel_parent(pid, cancel_actions) : false;
+        for (const auto& a : cancel_actions) {
+            std::string line = "CANCEL " + std::to_string(a.child_id);
+            auto out = state->pipe->submit_line(line);
+            account_fills(*state, out);
+        }
+        json::Value res_obj = json::Value::object();
+        res_obj.set("ok", ok);
+        res_obj.set("state", state_of(*state));
+        res.json(json::dump(res_obj));
+    });
+
+    server.post("/api/slicer/tick", [state](const HttpRequest&, HttpResponse& res) {
+        std::lock_guard<std::mutex> lock(state->mu);
+        if (!state->slicer) {
+            res.json("{\"actions\":0}");
+            return;
+        }
+        AdvisorConfig adv_cfg;
+        adv_cfg.tick_size = state->tick > 0 ? state->tick : 0.01;
+        ExecutionAdvisor advisor(adv_cfg);
+        auto liq = advisor.assess_market(*state->book);
+        uint64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        auto actions = state->slicer->on_timer(now_us, liq);
+        for (const auto& a : actions) {
+            std::string line;
+            if (a.action == ChildActionType::ADD_MARKET) {
+                line = "ADD " + std::string(a.side == OrderSide::BUY ? "BUY" : "SELL") + " MARKET " +
+                       std::to_string(a.qty) + " " + std::to_string(a.child_id);
+            } else if (a.action == ChildActionType::ADD_LIMIT) {
+                line = "ADD " + std::string(a.side == OrderSide::BUY ? "BUY" : "SELL") + " LIMIT " +
+                       num(a.price) + " " + std::to_string(a.qty) + " " + std::to_string(a.child_id);
+            } else if (a.action == ChildActionType::CANCEL) {
+                line = "CANCEL " + std::to_string(a.child_id);
+            }
+            if (!line.empty()) {
+                auto out = state->pipe->submit_line(line);
+                account_fills(*state, out);
+            }
+        }
+        json::Value res_obj = json::Value::object();
+        res_obj.set("actions", static_cast<long long>(actions.size()));
+        res_obj.set("orders", state->slicer->to_json());
+        res_obj.set("state", state_of(*state));
+        res.json(json::dump(res_obj));
+    });
+
+    // --- Scenario Endpoints ---
+    server.post("/api/scenario/flash-crash", [state](const HttpRequest&, HttpResponse& res) {
+        std::lock_guard<std::mutex> lock(state->mu);
+        state->reset(state->symbol, state->tick > 0 ? state->tick : 0.01);
+
+        // 1. Build initial normal book
+        std::vector<std::string> setup = {
+            "ADD BUY LIMIT 100.00 500 1",
+            "ADD BUY LIMIT 99.98 400 2",
+            "ADD BUY LIMIT 99.95 300 3",
+            "ADD BUY LIMIT 99.70 100 4", // Liquidity Void: 25 tick gap!
+            "ADD BUY LIMIT 99.50 200 5",
+            "ADD SELL LIMIT 100.02 500 6",
+            "ADD SELL LIMIT 100.05 400 7",
+            "ADD SELL LIMIT 100.10 800 8"
+        };
+        for (const auto& l : setup) account_fills(*state, state->pipe->submit_line(l));
+
+        // 2. Sudden Liquidity Drain: Top buyers withdraw quotes!
+        std::vector<std::string> drain = {
+            "CANCEL 1",
+            "CANCEL 2"
+        };
+        for (const auto& l : drain) account_fills(*state, state->pipe->submit_line(l));
+
+        // 3. Panic sell market order of 800 shares hits the hollow book
+        std::string crash = "ADD SELL MARKET 800 99";
+        account_fills(*state, state->pipe->submit_line(crash));
+
+        json::Value res_obj = json::Value::object();
+        res_obj.set("scenario", "Flash Crash / Liquidity Drain simulated");
+        res_obj.set("state", state_of(*state));
+        res.json(json::dump(res_obj));
+    });
+
+    server.post("/api/scenario/layering-attack", [state](const HttpRequest&, HttpResponse& res) {
+        std::lock_guard<std::mutex> lock(state->mu);
+        state->reset(state->symbol, state->tick > 0 ? state->tick : 0.01);
+
+        std::vector<std::string> init = {
+            "ADD BUY LIMIT 100.00 200 1",
+            "ADD BUY LIMIT 99.98 300 2",
+            "ADD SELL LIMIT 100.02 200 3",
+            "ADD SELL LIMIT 100.04 300 4"
+        };
+        for (const auto& l : init) account_fills(*state, state->pipe->submit_line(l));
+
+        // Spoofer places 4 massive layered BUY orders away from touch
+        std::vector<std::string> spoof_layers = {
+            "ADD BUY LIMIT 99.97 3000 501",
+            "ADD BUY LIMIT 99.96 3500 502",
+            "ADD BUY LIMIT 99.95 4000 503",
+            "ADD BUY LIMIT 99.94 4500 504"
+        };
+        for (const auto& l : spoof_layers) account_fills(*state, state->pipe->submit_line(l));
+
+        // Spoofer sells into the opposite side
+        std::string hit = "ADD SELL MARKET 150 505";
+        account_fills(*state, state->pipe->submit_line(hit));
+
+        // Spoofer rapidly cancels all layered orders
+        std::vector<std::string> spoof_cancels = {
+            "CANCEL 501",
+            "CANCEL 502",
+            "CANCEL 503",
+            "CANCEL 504"
+        };
+        for (const auto& l : spoof_cancels) account_fills(*state, state->pipe->submit_line(l));
+
+        json::Value res_obj = json::Value::object();
+        res_obj.set("scenario", "Layering & Spoofing Attack simulated");
+        res_obj.set("state", state_of(*state));
+        res.json(json::dump(res_obj));
     });
 }
