@@ -193,9 +193,10 @@ Pipeline::Outcome Pipeline::apply(const FeedEvent& ev) {
     rec.order_id       = ev.order_id;
 
     if (ev.type == FeedEventType::ADD) {
+        TimeInForce mkt_tif = (ev.tif == TimeInForce::FOK) ? TimeInForce::FOK : TimeInForce::IOC;
         ExecutionReport r = (ev.order_type == OrderType::MARKET)
-                                ? book_.add_market_order(ev.side, ev.qty, ev.order_id)
-                                : book_.add_limit_order(ev.side, ev.price, ev.qty, ev.order_id);
+                                ? book_.add_market_order(ev.side, ev.qty, ev.order_id, mkt_tif, ev.participant_id)
+                                : book_.add_limit_order(ev.side, ev.price, ev.qty, ev.order_id, ev.tif, ev.participant_id);
 
         out.applied    = r.accepted();
         out.seq        = r.seq;

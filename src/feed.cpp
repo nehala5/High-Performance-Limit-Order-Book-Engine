@@ -95,6 +95,19 @@ FeedParseResult FeedParser::parse(std::string_view line, size_t line_no) {
                 return fail(line_no, line, "malformed timestamp in '" + t + "'");
             }
             r.event.exchange_ts = ts;
+        } else if (t.rfind("pid=", 0) == 0) {
+            uint64_t pid = 0;
+            if (!parse_u64(t.substr(4), pid)) {
+                return fail(line_no, line, "malformed participant id in '" + t + "'");
+            }
+            r.event.participant_id = pid;
+        } else if (t.rfind("tif=", 0) == 0) {
+            std::string val = t.substr(4);
+            if (val == "GTC")            r.event.tif = TimeInForce::GTC;
+            else if (val == "IOC")       r.event.tif = TimeInForce::IOC;
+            else if (val == "FOK")       r.event.tif = TimeInForce::FOK;
+            else if (val == "POST_ONLY") r.event.tif = TimeInForce::POST_ONLY;
+            else return fail(line_no, line, "unknown tif in '" + t + "'");
         } else {
             args.push_back(std::move(t));
         }

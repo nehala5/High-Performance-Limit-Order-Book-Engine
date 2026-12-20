@@ -6,9 +6,10 @@
 
 const std::vector<OrderTransition> OrderBook::empty_history_;
 
-OrderBook::OrderBook(std::string symbol, Price tick_size)
+OrderBook::OrderBook(std::string symbol, Price tick_size, SelfTradePolicy stp)
     : symbol_(std::move(symbol))
     , tick_size_(tick_size)
+    , stp_(stp)
     , next_order_id_(1)
     , next_trade_id_(1)
     , next_seq_(0)
@@ -24,6 +25,40 @@ bool OrderBook::price_crosses(OrderSide side, Price incoming, Price resting) con
         return incoming >= resting;
     else
         return incoming <= resting;
+}
+
+bool OrderBook::would_cross(OrderSide side, Price price) const {
+    if (side == OrderSide::BUY) {
+        auto a = best_ask();
+        return a.has_value() && price >= *a;
+    }
+    auto b = best_bid();
+    return b.has_value() && price <= *b;
+}
+
+bool OrderBook::can_fill_completely(OrderSide side, OrderType type, Price price,
+                                    Quantity qty, ParticipantId pid) const {
+    Quantity avail = 0;
+    auto scan = [&](const auto& opposing) -> bool {
+        for (const auto& [lvl_px, lvl] : opposing) {
+            if (type != OrderType::MARKET && !price_crosses(side, price, lvl_px)) {
+                break;
+            }
+            for (OrderId rid : lvl.orders) {
+                auto it = orders_.find(rid);
+                if (it == orders_.end() || !it->second.is_resting()) continue;
+                if (stp_ != SelfTradePolicy::NONE && pid != 0 &&
+                    it->second.participant_id == pid) {
+                    if (stp_ == SelfTradePolicy::CANCEL_NEWEST) return false;
+                    continue; // CANCEL_OLDEST skips resting self-order
+                }
+                avail += it->second.remaining();
+                if (avail >= qty) return true;
+            }
+        }
+        return avail >= qty;
+    };
+    return (side == OrderSide::BUY) ? scan(asks_) : scan(bids_);
 }
 
 bool OrderBook::price_is_valid(Price price, RejectReason& why) const {
@@ -118,11 +153,12 @@ void OrderBook::update_order_status(Order& order, Quantity fill_qty, SeqNum seq)
                seq);
 }
 
-std::vector<Trade> OrderBook::match_order(Order& incoming, SeqNum seq) {
+std::vector<Trade> OrderBook::match_order(Order& incoming, SeqNum seq, bool& stp_cancelled) {
+    stp_cancelled = false;
     std::vector<Trade> result;
 
     auto do_match = [&](auto& opposing) {
-        while (!opposing.empty() && incoming.remaining() > 0) {
+        while (!opposing.empty() && incoming.remaining() > 0 && !stp_cancelled) {
             auto level_it = opposing.begin();
             auto& level = level_it->second;
 
@@ -142,6 +178,21 @@ std::vector<Trade> OrderBook::match_order(Order& incoming, SeqNum seq) {
                     continue;
                 }
                 Order& resting = resting_it->second;
+
+                if (stp_ != SelfTradePolicy::NONE && incoming.participant_id != 0 &&
+                    resting.participant_id == incoming.participant_id) {
+                    if (stp_ == SelfTradePolicy::CANCEL_NEWEST) {
+                        stp_cancelled = true;
+                        break;
+                    }
+                    // SelfTradePolicy::CANCEL_OLDEST: cancel resting order and continue
+                    Quantity cancelled_qty = resting.remaining();
+                    set_status(resting, OrderStatus::CANCELLED, seq);
+                    level.orders.pop_front();
+                    events_.record(OrderCancelled{resting.id, seq, cancelled_qty,
+                                                  Timestamp::clock::now()});
+                    continue;
+                }
 
                 Quantity fill = std::min(incoming.remaining(), resting.remaining());
 
@@ -187,23 +238,24 @@ std::vector<Trade> OrderBook::match_order(Order& incoming, SeqNum seq) {
 
 ExecutionReport OrderBook::reject_order(OrderId id, SeqNum seq, OrderSide side, OrderType type,
                                         Price price, Quantity qty, RejectReason why,
-                                        Timestamp ts) {
-    orders_.emplace(id, Order{id, seq, side, type, OrderStatus::NEW, price, qty, 0, ts});
+                                        Timestamp ts, TimeInForce tif, ParticipantId pid) {
+    orders_.emplace(id, Order{id, seq, side, type, OrderStatus::NEW, price, qty, 0, ts, tif, pid});
     // Rejection is a step in the life like any other, so the order's history
     // still explains how it ended up here.
     set_status(orders_.at(id), OrderStatus::REJECTED, seq);
     events_.record(OrderRejected{id, seq, side, type, price, qty, reason_name(why), ts});
 
     if (type == OrderType::LIMIT) {
-        commands_.record(OrderCommand{CommandKind::ADD_LIMIT, side, price, qty, id, 0, 0.0, false, seq, ts});
+        commands_.record(OrderCommand{CommandKind::ADD_LIMIT, side, price, qty, id, 0, 0.0, false, seq, ts, tif, pid});
     } else {
-        commands_.record(OrderCommand{CommandKind::ADD_MARKET, side, price, qty, id, 0, 0.0, false, seq, ts});
+        commands_.record(OrderCommand{CommandKind::ADD_MARKET, side, price, qty, id, 0, 0.0, false, seq, ts, tif, pid});
     }
 
     ExecutionReport report;
     report.order_id      = id;
     report.seq           = seq;
     report.type          = type;
+    report.tif           = tif;
     report.status        = OrderStatus::REJECTED;
     report.requested_qty = qty;
     report.filled_qty    = 0;
@@ -213,57 +265,80 @@ ExecutionReport OrderBook::reject_order(OrderId id, SeqNum seq, OrderSide side, 
 }
 
 ExecutionReport OrderBook::add_limit_order(OrderSide side, Price price, Quantity qty,
-                                           OrderId requested_id) {
+                                           OrderId requested_id, TimeInForce tif,
+                                           ParticipantId participant_id) {
     OrderId id = (requested_id != 0) ? requested_id : next_order_id_++;
     SeqNum seq = ++next_seq_;
     Timestamp ts = Timestamp::clock::now();
 
     if (orders_.count(id) != 0) {
         return reject_order(id, seq, side, OrderType::LIMIT, price, qty,
-                            RejectReason::DUPLICATE_ORDER_ID, ts);
+                            RejectReason::DUPLICATE_ORDER_ID, ts, tif, participant_id);
     }
     if (qty == 0) {
         return reject_order(id, seq, side, OrderType::LIMIT, price, qty,
-                            RejectReason::QUANTITY_NOT_POSITIVE, ts);
+                            RejectReason::QUANTITY_NOT_POSITIVE, ts, tif, participant_id);
     }
     RejectReason why = RejectReason::NONE;
     if (!price_is_valid(price, why)) {
-        return reject_order(id, seq, side, OrderType::LIMIT, price, qty, why, ts);
+        return reject_order(id, seq, side, OrderType::LIMIT, price, qty, why, ts, tif, participant_id);
+    }
+    if (tif == TimeInForce::POST_ONLY && would_cross(side, price)) {
+        return reject_order(id, seq, side, OrderType::LIMIT, price, qty,
+                            RejectReason::POST_ONLY_WOULD_CROSS, ts, tif, participant_id);
     }
 
     if (requested_id != 0 && id >= next_order_id_) next_order_id_ = id + 1;
 
     // NEW until it either starts working or trades.
     orders_.emplace(id, Order{id, seq, side, OrderType::LIMIT, OrderStatus::NEW,
-                              price, qty, 0, ts});
+                              price, qty, 0, ts, tif, participant_id});
     Order& order = orders_.at(id);
 
-    commands_.record(OrderCommand{CommandKind::ADD_LIMIT, side, price, qty, id, 0, 0.0, false, seq, ts});
+    commands_.record(OrderCommand{CommandKind::ADD_LIMIT, side, price, qty, id, 0, 0.0, false, seq, ts, tif, participant_id});
     events_.record(OrderAdded{id, seq, side, OrderType::LIMIT, price, qty, ts});
 
-    std::vector<Trade> executed = match_order(order, seq);
+    std::vector<Trade> executed;
+    bool stp_cancelled = false;
 
-    if (order.remaining() > 0) {
-        add_to_book(order, seq);
-    }
-    if (order.filled_qty > 0) {
-        events_.record(OrderFilled{id, seq, order.filled_qty, order.remaining(),
-                                   Timestamp::clock::now()});
+    if (tif == TimeInForce::FOK &&
+        !can_fill_completely(side, OrderType::LIMIT, price, qty, participant_id)) {
+        set_status(order, OrderStatus::CANCELLED, seq);
+        events_.record(OrderCancelled{id, seq, qty, Timestamp::clock::now()});
+    } else {
+        executed = match_order(order, seq, stp_cancelled);
+
+        if (stp_cancelled || ((tif == TimeInForce::IOC || tif == TimeInForce::FOK) && order.remaining() > 0)) {
+            if (order.remaining() > 0) {
+                Quantity rem = order.remaining();
+                set_status(order, OrderStatus::CANCELLED, seq);
+                events_.record(OrderCancelled{id, seq, rem, Timestamp::clock::now()});
+            }
+        } else if (order.remaining() > 0) {
+            add_to_book(order, seq);
+        }
+        if (order.filled_qty > 0) {
+            events_.record(OrderFilled{id, seq, order.filled_qty, order.remaining(),
+                                       Timestamp::clock::now()});
+        }
     }
 
     ExecutionReport report;
     report.order_id      = id;
     report.seq           = seq;
     report.type          = OrderType::LIMIT;
+    report.tif           = tif;
     report.status        = order.status;
     report.requested_qty = qty;
     report.filled_qty    = order.filled_qty;
-    report.leaves_qty    = order.remaining();
+    report.leaves_qty    = (order.status == OrderStatus::CANCELLED) ? 0 : order.remaining();
     for (const auto& t : executed) report.fills.push_back(Fill{t.passive_id, t.price, t.qty});
     return report;
 }
 
-ExecutionReport OrderBook::add_market_order(OrderSide side, Quantity qty, OrderId requested_id) {
+ExecutionReport OrderBook::add_market_order(OrderSide side, Quantity qty,
+                                            OrderId requested_id, TimeInForce tif,
+                                            ParticipantId participant_id) {
     OrderId id = (requested_id != 0) ? requested_id : next_order_id_++;
     SeqNum seq = ++next_seq_;
     Timestamp ts = Timestamp::clock::now();
@@ -274,39 +349,53 @@ ExecutionReport OrderBook::add_market_order(OrderSide side, Quantity qty, OrderI
 
     if (orders_.count(id) != 0) {
         return reject_order(id, seq, side, OrderType::MARKET, placeholder, qty,
-                            RejectReason::DUPLICATE_ORDER_ID, ts);
+                            RejectReason::DUPLICATE_ORDER_ID, ts, tif, participant_id);
     }
     if (qty == 0) {
         return reject_order(id, seq, side, OrderType::MARKET, placeholder, qty,
-                            RejectReason::QUANTITY_NOT_POSITIVE, ts);
+                            RejectReason::QUANTITY_NOT_POSITIVE, ts, tif, participant_id);
     }
 
     if (requested_id != 0 && id >= next_order_id_) next_order_id_ = id + 1;
 
     orders_.emplace(id, Order{id, seq, side, OrderType::MARKET, OrderStatus::NEW,
-                              placeholder, qty, 0, ts});
+                              placeholder, qty, 0, ts, tif, participant_id});
     Order& order = orders_.at(id);
 
-    commands_.record(OrderCommand{CommandKind::ADD_MARKET, side, placeholder, qty, id, 0, 0.0, false, seq, ts});
+    commands_.record(OrderCommand{CommandKind::ADD_MARKET, side, placeholder, qty, id, 0, 0.0, false, seq, ts, tif, participant_id});
     events_.record(OrderAdded{id, seq, side, OrderType::MARKET, placeholder, qty, ts});
 
-    std::vector<Trade> executed = match_order(order, seq);
+    std::vector<Trade> executed;
+    bool stp_cancelled = false;
 
-    // Whatever is left is simply discarded -- a market order has no resting
-    // remainder to work with.
-    if (order.filled_qty > 0) {
-        events_.record(OrderFilled{id, seq, order.filled_qty, order.remaining(),
-                                   Timestamp::clock::now()});
+    if (tif == TimeInForce::FOK &&
+        !can_fill_completely(side, OrderType::MARKET, placeholder, qty, participant_id)) {
+        set_status(order, OrderStatus::CANCELLED, seq);
+        events_.record(OrderCancelled{id, seq, qty, Timestamp::clock::now()});
+    } else {
+        executed = match_order(order, seq, stp_cancelled);
+        if (stp_cancelled && order.remaining() > 0) {
+            Quantity rem = order.remaining();
+            set_status(order, OrderStatus::CANCELLED, seq);
+            events_.record(OrderCancelled{id, seq, rem, Timestamp::clock::now()});
+        }
+        // Whatever is left is simply discarded -- a market order has no resting
+        // remainder to work with.
+        if (order.filled_qty > 0) {
+            events_.record(OrderFilled{id, seq, order.filled_qty, order.remaining(),
+                                       Timestamp::clock::now()});
+        }
     }
 
     ExecutionReport report;
     report.order_id      = id;
     report.seq           = seq;
     report.type          = OrderType::MARKET;
+    report.tif           = tif;
     report.status        = order.status;
     report.requested_qty = qty;
     report.filled_qty    = order.filled_qty;
-    report.leaves_qty    = order.remaining();
+    report.leaves_qty    = (order.status == OrderStatus::CANCELLED) ? 0 : order.remaining();
     for (const auto& t : executed) report.fills.push_back(Fill{t.passive_id, t.price, t.qty});
     return report;
 }
@@ -364,8 +453,15 @@ bool OrderBook::modify_order(OrderId id, Quantity new_qty, std::optional<Price> 
         // A new price makes this a new order as far as the opposing side is
         // concerned, so it has to trade before it is allowed to rest. Without
         // this the book could be left crossed.
-        match_order(order, seq);
-        if (order.remaining() > 0) {
+        bool stp_cancelled = false;
+        match_order(order, seq, stp_cancelled);
+        if (stp_cancelled) {
+            if (order.remaining() > 0) {
+                Quantity rem = order.remaining();
+                set_status(order, OrderStatus::CANCELLED, seq);
+                events_.record(OrderCancelled{id, seq, rem, Timestamp::clock::now()});
+            }
+        } else if (order.remaining() > 0) {
             add_to_book(order, seq);
         }
     } else if (priority_lost) {
@@ -604,15 +700,17 @@ void OrderBook::print_book(size_t levels) const {
 }
 
 OrderBook replay(std::string symbol, const std::vector<OrderCommand>& commands,
-                 Price tick_size) {
-    OrderBook book(std::move(symbol), tick_size);
+                 Price tick_size, SelfTradePolicy stp) {
+    OrderBook book(std::move(symbol), tick_size, stp);
     for (const auto& c : commands) {
         switch (c.kind) {
             case CommandKind::ADD_LIMIT:
-                book.add_limit_order(c.side, c.price, c.qty, c.target_id);
+                book.add_limit_order(c.side, c.price, c.qty, c.target_id,
+                                     c.tif, c.participant_id);
                 break;
             case CommandKind::ADD_MARKET:
-                book.add_market_order(c.side, c.qty, c.target_id);
+                book.add_market_order(c.side, c.qty, c.target_id,
+                                      c.tif, c.participant_id);
                 break;
             case CommandKind::CANCEL:
                 book.cancel_order(c.target_id);

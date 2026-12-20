@@ -7,6 +7,7 @@
 #include "adaptive_market_maker.hpp"
 #include "execution_advisor.hpp"
 #include "order_slicer.hpp"
+#include "nl_summarizer.hpp"
 #include "json.h"
 #include "web_ui_html.h"
 
@@ -72,6 +73,8 @@ struct AppState {
     std::unique_ptr<EngineSignalSource>     mm_signals;
     std::unique_ptr<AdaptiveMarketMaker>    mm;
     std::unique_ptr<OrderSlicer>            slicer;
+    std::optional<BookStateInput>           prev_summary_book;
+    uint64_t                                summary_start_us = 0;
 
     AppState(std::string sym, double t) {
         mm_cfg.tick_size = 0.0;       // follow the book's tick
@@ -109,6 +112,8 @@ struct AppState {
         mm_cfg.tick_size = 0.0;
         rebuild_mm();
         slicer = std::make_unique<OrderSlicer>();
+        prev_summary_book.reset();
+        summary_start_us = epoch_micros_now();
     }
 };
 
@@ -264,6 +269,8 @@ json::Value orders_of(const AppState& s, size_t limit) {
         e.set("seq", static_cast<unsigned long long>(o->seq));
         e.set("side", o->side == OrderSide::BUY ? "BUY" : "SELL");
         e.set("order_type", o->type == OrderType::LIMIT ? "LIMIT" : "MARKET");
+        e.set("tif", tif_name(o->tif));
+        e.set("participant_id", static_cast<unsigned long long>(o->participant_id));
         e.set("status", status_name(o->status));
         e.set("price", o->price);
         e.set("qty", static_cast<unsigned long long>(o->qty));
@@ -540,6 +547,7 @@ json::Value mm_of(const AppState& s) {
 // market maker's accounting if it hit one of the agent's resting quotes.
 void account_fills(AppState& s, const Pipeline::Outcome& o) {
     for (const auto& t : o.trades) {
+        if (s.slicer) s.slicer->record_market_volume(t.qty);
         if (t.passive_id != 0) {
             s.mm->on_fill(Fill{t.passive_id, t.price, t.qty});
             if (s.slicer) s.slicer->on_fill(t.passive_id, t.qty, t.price);
@@ -547,6 +555,12 @@ void account_fills(AppState& s, const Pipeline::Outcome& o) {
         if (t.aggressor_id != 0 && s.slicer) {
             s.slicer->on_fill(t.aggressor_id, t.qty, t.price);
         }
+    }
+    if (s.slicer && o.order_id != 0 &&
+        (o.status == OrderStatus::FILLED ||
+         o.status == OrderStatus::CANCELLED ||
+         o.status == OrderStatus::REJECTED)) {
+        s.slicer->on_child_closed(o.order_id);
     }
 }
 
@@ -575,9 +589,11 @@ void handle_order(AppState& s, const HttpRequest& req, HttpResponse& res) {
     json::Value body = json::parse(req.body, &ok);
     std::string side  = upper(body["side"].as_string());
     std::string type  = upper(body["type"].as_string());
+    std::string tif   = body.has("tif") ? upper(body["tif"].as_string()) : "";
     double price      = body["price"].as_number();
     long long qty     = static_cast<long long>(body["qty"].as_number());
     long long id      = static_cast<long long>(body["id"].as_number());
+    long long pid     = body.has("participant_id") ? static_cast<long long>(body["participant_id"].as_number()) : 0;
 
     if (side != "BUY" && side != "SELL") side = "BUY";
     if (type != "MARKET") type = "LIMIT";
@@ -597,6 +613,12 @@ void handle_order(AppState& s, const HttpRequest& req, HttpResponse& res) {
         } while (s.book->get_order(static_cast<OrderId>(id)) != nullptr);
     }
     line += " " + std::to_string(id);
+    if (tif == "IOC" || tif == "FOK" || tif == "POST_ONLY" || tif == "GTC") {
+        line += " tif=" + tif;
+    }
+    if (pid > 0) {
+        line += " pid=" + std::to_string(pid);
+    }
 
     Pipeline::Outcome o = s.pipe->submit_line(line);
     account_fills(s, o);
@@ -677,7 +699,8 @@ void handle_reset(AppState& s, const HttpRequest& req, HttpResponse& res) {
 // This is the reconstruction guarantee, exposed to the UI as a button.
 void handle_replay(AppState& s, const HttpRequest&, HttpResponse& res) {
     std::lock_guard<std::mutex> lock(s.mu);
-    OrderBook rebuilt = replay(s.symbol, s.book->command_log().all(), s.tick);
+    OrderBook rebuilt = replay(s.symbol, s.book->command_log().all(), s.tick,
+                               s.book->self_trade_policy());
 
     bool identical = s.book->depth(1000).bids.size() == rebuilt.depth(1000).bids.size() &&
                      s.book->depth(1000).asks.size() == rebuilt.depth(1000).asks.size() &&
@@ -913,6 +936,144 @@ void handle_mm_config(AppState& s, const HttpRequest& req, HttpResponse& res) {
     mm_payload(s, res);
 }
 
+SummaryStyle parse_summary_style(const std::string& raw) {
+    const std::string u = upper(raw);
+    if (u == "CONCISE") return SummaryStyle::Concise;
+    if (u == "TECHNICAL") return SummaryStyle::Technical;
+    return SummaryStyle::Detailed;
+}
+
+SummaryInput build_summary_input(const AppState& s) {
+    SummaryInput in;
+    in.symbol = s.symbol;
+    const uint64_t now_us = epoch_micros_now();
+    in.window = {s.summary_start_us, now_us};
+
+    const L2Snapshot snap = s.book->depth(8);
+    in.book = BookStateInput::from_snapshot(snap);
+    if (s.prev_summary_book) {
+        in.prev_book = s.prev_summary_book;
+    }
+
+    const Analytics a = s.pipe->analytics();
+    const auto& tr = s.book->trades();
+    if (a.trades > 0) {
+        TradeStatsInput t;
+        t.volume = a.total_volume;
+        t.vwap = a.vwap();
+        t.high = a.high;
+        t.low = a.low;
+        t.trade_count = a.trades;
+        t.buy_volume = a.buy_volume;
+        t.sell_volume = a.sell_volume;
+        if (!tr.empty() && tr.front().price > 0.0) {
+            t.price_change = tr.back().price - tr.front().price;
+            t.price_change_pct = (t.price_change / tr.front().price) * 100.0;
+        }
+        in.trades = t;
+    }
+
+    AdvisorConfig adv_cfg;
+    adv_cfg.tick_size = s.tick > 0 ? s.tick : 0.01;
+    ExecutionAdvisor advisor(adv_cfg);
+    const LiquidityAssessment liq = advisor.assess_snapshot(snap);
+
+    LiquiditySignalsInput lsi;
+    lsi.depth_near_mid = static_cast<double>(liq.depth_near_mid);
+    lsi.bid_void = liq.bid_void_detected;
+    lsi.ask_void = liq.ask_void_detected;
+    if (s.ana) {
+        lsi.imbalance_trend = s.ana->current().depth_imbalance;
+    }
+    if (!snap.bids.empty()) {
+        double avg_bid = static_cast<double>(liq.total_bid_depth) / static_cast<double>(snap.bids.size());
+        for (const auto& lvl : snap.bids) {
+            if (avg_bid > 0.0 && static_cast<double>(lvl.total_qty) >= 3.0 * avg_bid) {
+                if (!lsi.bid_wall_qty || lvl.total_qty > *lsi.bid_wall_qty) {
+                    lsi.bid_wall_price = lvl.price;
+                    lsi.bid_wall_qty = lvl.total_qty;
+                }
+            }
+        }
+    }
+    if (!snap.asks.empty()) {
+        double avg_ask = static_cast<double>(liq.total_ask_depth) / static_cast<double>(snap.asks.size());
+        for (const auto& lvl : snap.asks) {
+            if (avg_ask > 0.0 && static_cast<double>(lvl.total_qty) >= 3.0 * avg_ask) {
+                if (!lsi.ask_wall_qty || lvl.total_qty > *lsi.ask_wall_qty) {
+                    lsi.ask_wall_price = lvl.price;
+                    lsi.ask_wall_qty = lvl.total_qty;
+                }
+            }
+        }
+    }
+    in.liquidity = lsi;
+
+    if (s.det) {
+        for (const auto& al : s.det->alerts()) {
+            in.alerts.emplace_back(al, 0);
+        }
+    }
+    if (s.mm) {
+        in.mm = MarketMakerStatsInput::from_stats(s.mm->stats());
+    }
+
+    if (a.snapshots_with_spread > 0 && a.mean_spread > 0.0) {
+        in.baseline_spread = a.mean_spread;
+    } else if (s.tick > 0.0) {
+        in.baseline_spread = 2.0 * s.tick;
+    }
+
+    return in;
+}
+
+void handle_summary(AppState& s, const HttpRequest& req, HttpResponse& res, bool report_mode) {
+    std::string style_str = req.param("style");
+    if (style_str.empty() && !req.body.empty()) {
+        bool parsed = false;
+        json::Value body = json::parse(req.body, &parsed);
+        if (parsed && body.is_object() && body.has("style")) {
+            style_str = body["style"].as_string();
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(s.mu);
+    SummarizerConfig cfg = SummarizerConfig::default_config();
+    cfg.tick_size = s.tick > 0 ? s.tick : 0.01;
+    cfg.style = parse_summary_style(style_str);
+
+    NLSummarizer summarizer(cfg);
+    SummaryInput in = build_summary_input(s);
+    Summary out = report_mode ? summarizer.generate_session_report(in)
+                              : summarizer.summarize(in);
+
+    json::Value facts_arr = json::Value::array();
+    for (const auto& f : out.facts) {
+        facts_arr.push(f.to_json());
+    }
+
+    json::Value alert_exps = json::Value::array();
+    if (s.det) {
+        for (const auto& al : s.det->alerts()) {
+            json::Value ae = json::Value::object();
+            ae.set("alert_id", static_cast<long long>(al.order_id));
+            ae.set("score", al.score);
+            ae.set("explanation", summarizer.explain_alert(al));
+            alert_exps.push(std::move(ae));
+        }
+    }
+
+    json::Value resp = json::Value::object();
+    resp.set("symbol", s.symbol);
+    resp.set("text", out.text);
+    resp.set("style", summary_style_name(out.style));
+    resp.set("renderer", out.renderer);
+    resp.set("generated_at_us", static_cast<long long>(out.generated_at_us));
+    resp.set("facts", std::move(facts_arr));
+    resp.set("alert_explanations", std::move(alert_exps));
+    res.json(json::dump(resp));
+}
+
 }  // namespace
 
 void register_web_app(HttpServer& server, std::string symbol, double tick_size) {
@@ -1000,6 +1161,30 @@ void register_web_app(HttpServer& server, std::string symbol, double tick_size) 
     server.post("/api/replay", [state](const HttpRequest& req, HttpResponse& res) {
         handle_replay(*state, req, res);
     });
+    server.post("/api/stp", [state](const HttpRequest& req, HttpResponse& res) {
+        bool parsed = false;
+        json::Value body = json::parse(req.body, &parsed);
+        if (!parsed || !body.is_object()) {
+            res.status = 400;
+            res.json("{\"error\":\"expected JSON object\"}");
+            return;
+        }
+        std::string pol = upper(body["policy"].as_string());
+        SelfTradePolicy stp = SelfTradePolicy::NONE;
+        if (pol == "CANCEL_NEWEST") stp = SelfTradePolicy::CANCEL_NEWEST;
+        else if (pol == "CANCEL_OLDEST") stp = SelfTradePolicy::CANCEL_OLDEST;
+        else if (pol != "NONE") {
+            res.status = 400;
+            res.json("{\"error\":\"policy must be NONE, CANCEL_NEWEST, or CANCEL_OLDEST\"}");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(state->mu);
+        state->book->set_self_trade_policy(stp);
+        json::Value out = json::Value::object();
+        out.set("policy", stp_name(stp));
+        out.set("state", state_of(*state));
+        res.json(json::dump(out));
+    });
 
     server.get("/api/advisor/regime", [state](const HttpRequest&, HttpResponse& res) {
         std::lock_guard<std::mutex> lock(state->mu);
@@ -1063,8 +1248,13 @@ void register_web_app(HttpServer& server, std::string symbol, double tick_size) 
         std::string strat = upper(body["strategy"].as_string());
         if (strat == "TWAP") p.strategy = SliceStrategy::TWAP;
         else if (strat == "ADAPTIVE" || strat == "ADAPTIVE_DEPTH") p.strategy = SliceStrategy::ADAPTIVE_DEPTH;
+        else if (strat == "POV") p.strategy = SliceStrategy::POV;
+        else if (strat == "VWAP") p.strategy = SliceStrategy::VWAP;
         else p.strategy = SliceStrategy::ICEBERG;
 
+        if (body.has("pov_rate") && body["pov_rate"].as_number() > 0) {
+            p.pov_rate = body["pov_rate"].as_number();
+        }
         if (body.has("interval_ms") && body["interval_ms"].as_number() > 0) {
             p.interval_us = static_cast<uint64_t>(body["interval_ms"].as_number() * 1000.0);
         }
@@ -1120,8 +1310,49 @@ void register_web_app(HttpServer& server, std::string symbol, double tick_size) 
         }
         json::Value res_obj = json::Value::object();
         res_obj.set("ok", ok);
+        res_obj.set("orders", state->slicer ? state->slicer->to_json() : json::Value::array());
         res_obj.set("state", state_of(*state));
         res.json(json::dump(res_obj));
+    });
+
+    server.post("/api/slicer/pause", [state](const HttpRequest& req, HttpResponse& res) {
+        bool parsed = false;
+        json::Value body = json::parse(req.body, &parsed);
+        uint64_t pid = static_cast<uint64_t>(body["parent_id"].as_number());
+
+        std::lock_guard<std::mutex> lock(state->mu);
+        bool ok = state->slicer ? state->slicer->pause_parent(pid) : false;
+        json::Value res_obj = json::Value::object();
+        res_obj.set("ok", ok);
+        res_obj.set("orders", state->slicer ? state->slicer->to_json() : json::Value::array());
+        res.json(json::dump(res_obj));
+    });
+
+    server.post("/api/slicer/resume", [state](const HttpRequest& req, HttpResponse& res) {
+        bool parsed = false;
+        json::Value body = json::parse(req.body, &parsed);
+        uint64_t pid = static_cast<uint64_t>(body["parent_id"].as_number());
+
+        std::lock_guard<std::mutex> lock(state->mu);
+        bool ok = state->slicer ? state->slicer->resume_parent(pid) : false;
+        json::Value res_obj = json::Value::object();
+        res_obj.set("ok", ok);
+        res_obj.set("orders", state->slicer ? state->slicer->to_json() : json::Value::array());
+        res.json(json::dump(res_obj));
+    });
+
+    // --- NL Summarizer Endpoints ---
+    server.get("/api/summary", [state](const HttpRequest& req, HttpResponse& res) {
+        handle_summary(*state, req, res, false);
+    });
+    server.post("/api/summary", [state](const HttpRequest& req, HttpResponse& res) {
+        handle_summary(*state, req, res, false);
+    });
+    server.get("/api/summary/report", [state](const HttpRequest& req, HttpResponse& res) {
+        handle_summary(*state, req, res, true);
+    });
+    server.post("/api/summary/report", [state](const HttpRequest& req, HttpResponse& res) {
+        handle_summary(*state, req, res, true);
     });
 
     server.post("/api/slicer/tick", [state](const HttpRequest&, HttpResponse& res) {
@@ -1200,24 +1431,32 @@ void register_web_app(HttpServer& server, std::string symbol, double tick_size) 
         state->reset(state->symbol, state->tick > 0 ? state->tick : 0.01);
 
         std::vector<std::string> init = {
-            "ADD BUY LIMIT 100.00 200 1",
-            "ADD BUY LIMIT 99.98 300 2",
-            "ADD SELL LIMIT 100.02 200 3",
-            "ADD SELL LIMIT 100.04 300 4"
+            "ADD BUY LIMIT 100.00 50 1",
+            "ADD BUY LIMIT 99.99 50 2",
+            "ADD BUY LIMIT 99.98 50 3",
+            "ADD BUY LIMIT 99.97 50 4",
+            "ADD BUY LIMIT 99.96 50 5",
+            "ADD SELL LIMIT 100.02 50 6",
+            "ADD SELL LIMIT 100.03 50 7",
+            "ADD SELL LIMIT 100.04 50 8",
+            "ADD SELL LIMIT 100.05 50 9",
+            "ADD SELL LIMIT 100.06 50 10"
         };
         for (const auto& l : init) account_fills(*state, state->pipe->submit_line(l));
 
-        // Spoofer places 4 massive layered BUY orders away from touch
+        // Spoofer places 6 massive layered BUY orders away from touch
         std::vector<std::string> spoof_layers = {
-            "ADD BUY LIMIT 99.97 3000 501",
-            "ADD BUY LIMIT 99.96 3500 502",
-            "ADD BUY LIMIT 99.95 4000 503",
-            "ADD BUY LIMIT 99.94 4500 504"
+            "ADD BUY LIMIT 99.90 3000 501",
+            "ADD BUY LIMIT 99.90 3500 502",
+            "ADD BUY LIMIT 99.90 4000 503",
+            "ADD BUY LIMIT 99.90 4500 504",
+            "ADD BUY LIMIT 99.90 5000 505",
+            "ADD BUY LIMIT 99.90 5500 506"
         };
         for (const auto& l : spoof_layers) account_fills(*state, state->pipe->submit_line(l));
 
         // Spoofer sells into the opposite side
-        std::string hit = "ADD SELL MARKET 150 505";
+        std::string hit = "ADD SELL MARKET 25 507";
         account_fills(*state, state->pipe->submit_line(hit));
 
         // Spoofer rapidly cancels all layered orders
@@ -1225,7 +1464,9 @@ void register_web_app(HttpServer& server, std::string symbol, double tick_size) 
             "CANCEL 501",
             "CANCEL 502",
             "CANCEL 503",
-            "CANCEL 504"
+            "CANCEL 504",
+            "CANCEL 505",
+            "CANCEL 506"
         };
         for (const auto& l : spoof_cancels) account_fills(*state, state->pipe->submit_line(l));
 
@@ -1233,5 +1474,75 @@ void register_web_app(HttpServer& server, std::string symbol, double tick_size) 
         res_obj.set("scenario", "Layering & Spoofing Attack simulated");
         res_obj.set("state", state_of(*state));
         res.json(json::dump(res_obj));
+    });
+
+    server.post("/api/scenario/quote-stuffing", [state](const HttpRequest&, HttpResponse& res) {
+        std::lock_guard<std::mutex> lock(state->mu);
+        state->reset(state->symbol, state->tick > 0 ? state->tick : 0.01);
+
+        // 10 baseline resting orders so SpoofDetector baseline is warmed up
+        for (int i = 1; i <= 5; ++i) {
+            account_fills(*state, state->pipe->submit_line(
+                "ADD BUY LIMIT " + num(100.00 - i * 0.01) + " 50 " + std::to_string(i)));
+            account_fills(*state, state->pipe->submit_line(
+                "ADD SELL LIMIT " + num(100.01 + i * 0.01) + " 50 " + std::to_string(i + 5)));
+        }
+        // High-frequency quote stuffing burst: rapid add + immediate cancel storm
+        for (int k = 0; k < 12; ++k) {
+            std::string oid = std::to_string(700 + k);
+            account_fills(*state, state->pipe->submit_line(
+                "ADD SELL LIMIT 100.12 2000 " + oid + " pid=888"));
+            account_fills(*state, state->pipe->submit_line("CANCEL " + oid));
+        }
+
+        json::Value res_obj = json::Value::object();
+        res_obj.set("scenario", "Quote Stuffing burst simulated");
+        res_obj.set("state", state_of(*state));
+        res.json(json::dump(res_obj));
+    });
+
+    server.post("/api/summary/mark", [state](const HttpRequest&, HttpResponse& res) {
+        std::lock_guard<std::mutex> lock(state->mu);
+        state->prev_summary_book = BookStateInput::from_snapshot(state->book->depth(8));
+        state->summary_start_us = epoch_micros_now();
+        json::Value out = json::Value::object();
+        out.set("ok", true);
+        out.set("marked_at_us", static_cast<long long>(state->summary_start_us));
+        res.json(json::dump(out));
+    });
+
+    server.get("/api/export/feed", [state](const HttpRequest&, HttpResponse& res) {
+        std::lock_guard<std::mutex> lock(state->mu);
+        std::ostringstream os;
+        os << "# Exported feed for " << state->symbol << "\n";
+        for (const auto& c : state->book->command_log().all()) {
+            auto append_tags = [&](const OrderCommand& cmd) {
+                if (cmd.tif != TimeInForce::GTC) os << " tif=" << tif_name(cmd.tif);
+                if (cmd.participant_id != 0) os << " pid=" << cmd.participant_id;
+            };
+            switch (c.kind) {
+                case CommandKind::ADD_LIMIT:
+                    os << "ADD " << (c.side == OrderSide::BUY ? "BUY" : "SELL")
+                       << " LIMIT " << num(c.price) << " " << c.qty << " " << c.target_id;
+                    append_tags(c);
+                    os << "\n";
+                    break;
+                case CommandKind::ADD_MARKET:
+                    os << "ADD " << (c.side == OrderSide::BUY ? "BUY" : "SELL")
+                       << " MARKET " << c.qty << " " << c.target_id;
+                    append_tags(c);
+                    os << "\n";
+                    break;
+                case CommandKind::CANCEL:
+                    os << "CANCEL " << c.target_id << "\n";
+                    break;
+                case CommandKind::MODIFY:
+                    os << "MODIFY " << c.target_id << " " << c.new_qty;
+                    if (c.has_new_price) os << " " << num(c.new_price);
+                    os << "\n";
+                    break;
+            }
+        }
+        res.text(os.str());
     });
 }

@@ -232,7 +232,16 @@ const char* index_html = R"WEBUI(<!DOCTYPE html>
       </div>
       <div class="form-row"><label>Price ($)</label><input type="number" id="inPrice" step="0.01" value="175.40"></div>
       <div class="form-row"><label>Shares</label><input type="number" id="inQty" step="1" value="10"></div>
+      <div class="form-row"><label>Time in Force</label>
+        <select id="inTif" style="width:100%;padding:5px 8px;background:var(--input);border:1px solid var(--border);color:var(--text);border-radius:4px;font-size:12px">
+          <option value="GTC">GTC (Good-Til-Cancel)</option>
+          <option value="IOC">IOC (Immediate-or-Cancel)</option>
+          <option value="FOK">FOK (Fill-or-Kill)</option>
+          <option value="POST_ONLY">POST_ONLY (Maker Only)</option>
+        </select>
+      </div>
       <div class="form-row"><label>Order id</label><input type="number" id="inId" step="1" placeholder="auto"></div>
+      <div class="form-row"><label>Trader id</label><input type="number" id="inPid" step="1" placeholder="optional (STP)"></div>
       <div class="btns"><button class="primary" id="placeBtn">Place BUY Order for AAPL</button></div>
 
       <h3 class="sec">Manage</h3>
@@ -261,6 +270,7 @@ const char* index_html = R"WEBUI(<!DOCTYPE html>
       <div class="btns" style="margin-top:8px">
         <button id="feedBtn">Apply Feed</button>
         <button id="demoBtn">Load Demo</button>
+        <button id="exportFeedBtn">Export Feed</button>
       </div>
       <div class="btns" style="margin-top:8px">
         <button id="replayBtn">Verify Replay</button>
@@ -270,6 +280,7 @@ const char* index_html = R"WEBUI(<!DOCTYPE html>
       <div class="btns" style="display:flex;flex-direction:column;gap:6px">
         <button id="scenarioFlashCrash" class="sell" style="font-weight:600">⚡ Flash Crash &amp; Liquidity Drain</button>
         <button id="scenarioLayering" class="buy" style="font-weight:600">🛡️ Layering / Spoof Attack</button>
+        <button id="scenarioStuffing" style="font-weight:600">🌪️ Quote Stuffing Burst</button>
       </div>
     </div>
   </section>
@@ -366,6 +377,8 @@ const char* index_html = R"WEBUI(<!DOCTYPE html>
               <option value="ICEBERG">Iceberg (Hidden Size)</option>
               <option value="TWAP">TWAP (Time Sliced)</option>
               <option value="ADAPTIVE">Adaptive (Depth Guard)</option>
+              <option value="POV">POV (Volume Participation)</option>
+              <option value="VWAP">VWAP (U-Shaped Schedule)</option>
             </select>
             <select id="slicerSide" style="width:70px;padding:5px 6px;font-size:12px;background:var(--input);border:1px solid var(--border);color:var(--text);border-radius:4px">
               <option value="BUY">BUY</option>
@@ -375,6 +388,10 @@ const char* index_html = R"WEBUI(<!DOCTYPE html>
           <div style="display:flex;gap:6px">
             <input type="number" id="slicerTotalQty" value="1500" step="100" placeholder="Total Qty" style="flex:1;padding:5px 6px;font-size:12px;background:var(--input);border:1px solid var(--border);color:var(--text);border-radius:4px">
             <input type="number" id="slicerSliceQty" value="100" step="10" placeholder="Slice Qty" style="flex:1;padding:5px 6px;font-size:12px;background:var(--input);border:1px solid var(--border);color:var(--text);border-radius:4px">
+          </div>
+          <div style="display:flex;gap:6px">
+            <input type="number" id="slicerLimitPrice" step="0.01" min="0" placeholder="Limit px (0=MKT)" style="flex:1;padding:5px 6px;font-size:12px;background:var(--input);border:1px solid var(--border);color:var(--text);border-radius:4px">
+            <input type="number" id="slicerIntervalMs" value="1000" step="100" min="100" placeholder="TWAP ms" style="flex:1;padding:5px 6px;font-size:12px;background:var(--input);border:1px solid var(--border);color:var(--text);border-radius:4px">
           </div>
           <button class="primary" id="slicerLaunchBtn" style="padding:6px">Launch Algorithmic Slicer</button>
         </div>
@@ -394,6 +411,7 @@ const char* index_html = R"WEBUI(<!DOCTYPE html>
       <button data-tab="analytics">Analytics</button>
       <button data-tab="micro">Microstructure</button>
       <button data-tab="anomaly">Anomaly</button>
+      <button data-tab="summary">NL Summary</button>
     </div>
     <div class="tabbody" id="tabbody"></div>
   </section>
@@ -402,7 +420,7 @@ const char* index_html = R"WEBUI(<!DOCTYPE html>
 <script>
 const API = "";
 let S = null, MM = null;
-let side = "BUY", type = "LIMIT", tab = "trades";
+let side = "BUY", type = "LIMIT", tab = "trades", summaryStyle = "Detailed", lastSessionReport = "";
 let tickBusy = false, mmBusy = false, mmConfigLoaded = false;
 let currentSymbol = "AAPL";
 const WATCH = [
@@ -967,10 +985,11 @@ async function renderTab() {
         ]));
     } else if (tab === "orders") {
       const {orders} = await api("/api/orders");
-      b.innerHTML = table(["id","side","type","status","price","qty","filled","remaining"],
+      b.innerHTML = table(["id","side","type","tif","status","price","qty","filled","remaining"],
         orders.map(o => [
           o.id, `<span class="${o.side==="BUY"?"green":"red"}">${o.side}</span>`,
-          o.order_type, `<span class="tag">${o.status}</span>`, fmt(o.price),
+          o.order_type, `<span class="tag">${esc(o.tif||"GTC")}</span>`,
+          `<span class="tag">${o.status}</span>`, fmt(o.price),
           o.qty.toLocaleString(), o.filled_qty.toLocaleString(), o.remaining.toLocaleString()
         ]));
     } else if (tab === "events") {
@@ -1055,6 +1074,76 @@ async function renderTab() {
       }
       html += `</div>`;
       b.innerHTML = html;
+    } else if (tab === "summary") {
+      const sum = await api("/api/summary?style=" + encodeURIComponent(summaryStyle));
+      const facts = sum.facts || [];
+      const exps = sum.alert_explanations || [];
+      const sevCls = s => s === "Critical" ? "red" : (s === "Notable" ? "amber" : "");
+      let html = `<div class="body">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+          <div style="display:flex;align-items:center;gap:8px">
+            <span class="tag">${esc(sum.symbol || currentSymbol)}</span>
+            <span class="tag">${esc(sum.renderer || "TemplateRenderer")}</span>
+            <label class="muted" style="font-size:12px">Style:</label>
+            <select id="sumStyleSel" style="padding:4px 8px;font-size:12px;background:var(--input);border:1px solid var(--border);color:var(--text);border-radius:4px">
+              <option value="Concise" ${summaryStyle==="Concise"?"selected":""}>Concise</option>
+              <option value="Detailed" ${summaryStyle==="Detailed"?"selected":""}>Detailed</option>
+              <option value="Technical" ${summaryStyle==="Technical"?"selected":""}>Technical</option>
+            </select>
+          </div>
+          <div style="display:flex;gap:6px">
+            <button id="sumMarkBtn">Mark Window</button>
+            <button id="sumRefreshBtn">Refresh Summary</button>
+            <button class="primary" id="sumReportBtn">Generate Session Report</button>
+          </div>
+        </div>
+        <div style="padding:12px;background:var(--panel2);border:1px solid var(--border);border-radius:8px;line-height:1.55;font-size:13px;margin-bottom:12px">
+          ${esc(sum.text || "No summary available.")}
+        </div>`;
+
+      html += `<h3 class="sec">Extracted Facts (${facts.length})</h3>`;
+      if (!facts.length) {
+        html += `<div class="muted" style="margin-bottom:10px">No notable thresholds exceeded in this window.</div>`;
+      } else {
+        html += `<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px">` +
+          facts.map(f => `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 10px;background:var(--panel);border:1px solid var(--border);border-radius:6px;font-size:12px">
+            <span><span class="tag ${sevCls(f.severity)}">${esc(f.severity)}</span> <b>${esc(f.type)}</b> &mdash; ${esc(f.detail || f.subject || "")}</span>
+            <span class="muted">${fmt(f.value, 2)} ${esc(f.unit || "")}</span>
+          </div>`).join("") + `</div>`;
+      }
+
+      if (exps.length) {
+        html += `<h3 class="sec">Surveillance Alert Explanations (${exps.length})</h3>`;
+        html += `<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px">` +
+          exps.map(a => `<div class="alert">
+            <div class="head"><span>Alert <b>#${a.alert_id}</b></span><span class="score">${fmt(a.score, 0)}</span></div>
+            <div style="font-size:12px;line-height:1.45">${esc(a.explanation)}</div>
+          </div>`).join("") + `</div>`;
+      }
+
+      if (lastSessionReport) {
+        html += `<div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px">
+          <h3 class="sec" style="margin:0">Session Report (Markdown)</h3>
+          <button id="sumCopyReportBtn" style="padding:4px 8px;font-size:11px">Copy Markdown</button>
+        </div>
+        <pre id="sumReportPre" style="margin-top:6px;padding:10px;background:var(--panel);border:1px solid var(--border);border-radius:6px;font-size:11px;white-space:pre-wrap;line-height:1.45;max-height:260px;overflow-y:auto">${esc(lastSessionReport)}</pre>`;
+      }
+      html += `</div>`;
+      b.innerHTML = html;
+
+      $("sumStyleSel").onchange = () => { summaryStyle = $("sumStyleSel").value; renderTab(); };
+      $("sumMarkBtn").onclick = async () => { await post("/api/summary/mark", {}); renderTab(); };
+      $("sumRefreshBtn").onclick = () => renderTab();
+      $("sumReportBtn").onclick = async () => {
+        const rep = await api("/api/summary/report?style=" + encodeURIComponent(summaryStyle));
+        lastSessionReport = rep.text || "";
+        renderTab();
+      };
+      if ($("sumCopyReportBtn")) {
+        $("sumCopyReportBtn").onclick = () => {
+          if (navigator.clipboard) navigator.clipboard.writeText(lastSessionReport);
+        };
+      }
     }
   } catch (e) {
     b.innerHTML = `<div class="empty red">${esc(e.message)}</div>`;
@@ -1103,7 +1192,9 @@ function drawChart(series) {
 async function placeOrder() {
   const body = {
     side, type, qty: Number($("inQty").value),
-    price: Number($("inPrice").value), id: Number($("inId").value || 0)
+    price: Number($("inPrice").value), id: Number($("inId").value || 0),
+    tif: $("inTif") ? $("inTif").value : "GTC",
+    participant_id: Number($("inPid") ? ($("inPid").value || 0) : 0)
   };
   try {
     const r = await post("/api/order", body);
@@ -1298,10 +1389,22 @@ async function runSimulator() {
   try {
     const r = await post("/api/advisor/estimate", {side, qty});
     const riskCls = r.risk_level === "LOW" ? "green" : r.risk_level === "MODERATE" ? "amber" : "red";
+    const fillsHtml = (r.fills && r.fills.length) ? `
+      <div style="margin-top:8px;max-height:110px;overflow-y:auto;border-top:1px solid var(--border);padding-top:6px">
+        <div class="muted" style="font-size:11px;margin-bottom:4px">Simulated Book Walk (${r.fills.length} level${r.fills.length===1?"":"s"})</div>
+        <table style="width:100%;font-size:11px;border-collapse:collapse">
+          <thead><tr class="muted"><th style="text-align:left">Price</th><th style="text-align:right">Qty Taken</th><th style="text-align:right">Level Left</th></tr></thead>
+          <tbody>${r.fills.map(f => `<tr><td>$${fmt(f.price)}</td><td style="text-align:right">${Number(f.qty_taken).toLocaleString()}</td><td style="text-align:right">${Number(f.level_remaining).toLocaleString()}</td></tr>`).join("")}</tbody>
+        </table>
+      </div>` : "";
+    const warnBadges = [
+      !r.is_fully_fillable ? `<span class="tag red">PARTIAL (${r.filled_qty}/${r.requested_qty})</span>` : "",
+      r.void_traversed ? `<span class="tag amber">VOID TRAVERSED</span>` : ""
+    ].filter(Boolean).join(" ");
     box.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:6px;flex-wrap:wrap">
         <span>Simulated <b>${esc(r.side)} ${r.requested_qty.toLocaleString()} shares of ${esc(stock.name)} (${esc(currentSymbol)})</b></span>
-        <span class="tag ${riskCls}">${esc(r.risk_level)} RISK</span>
+        <span>${warnBadges} <span class="tag ${riskCls}">${esc(r.risk_level)} RISK</span></span>
       </div>
       <div style="margin-bottom:8px;padding:8px;background:rgba(255,255,255,0.02);border:1px solid var(--border);border-radius:6px;line-height:1.4">
         <b>Advice for ${esc(stock.name)}:</b> ${esc(r.advice)}
@@ -1310,10 +1413,11 @@ async function runSimulator() {
         <div class="k">Expected VWAP</div><div class="v accent">$${fmt(r.expected_vwap)}</div>
         <div class="k">Touch Price</div><div class="v">$${fmt(r.best_price)}</div>
         <div class="k">Slippage</div><div class="v ${riskCls}">$${fmt(r.slippage_pts)} (${fmt(r.slippage_ticks, 1)} ticks / ${fmt(r.slippage_pct, 2)}%)</div>
-        <div class="k">Levels Swept</div><div class="v">${r.levels_swept}</div>
+        <div class="k">Levels Swept</div><div class="v">${r.levels_swept} (Impact: ${fmt(r.market_impact_ticks, 1)}t)</div>
         <div class="k">Worst Fill Price</div><div class="v">$${fmt(r.worst_price)}</div>
         <div class="k">Depth Consumed</div><div class="v">${fmt(r.depth_consumed_pct, 1)}%</div>
       </div>
+      ${fillsHtml}
     `;
   } catch (e) {
     box.innerHTML = `<div class="red">${esc(e.message)}</div>`;
@@ -1330,9 +1434,17 @@ async function refreshSlicer() {
     }
     box.innerHTML = orders.map(o => {
       const pct = o.total_qty ? Math.round((o.filled_qty / o.total_qty) * 100) : 0;
-      const statusCls = o.status === "COMPLETED" ? "green" : o.status === "ACTIVE" ? "accent" : "amber";
+      const statusCls = o.status === "COMPLETED" ? "green" : o.status === "ACTIVE" ? "accent" : (o.status === "CANCELLED" ? "red" : "amber");
       const sym = o.symbol || currentSymbol;
       const st = getStockInfo(sym);
+      const canControl = o.status === "ACTIVE" || o.status === "PAUSED";
+      const ctrlBtns = canControl ? `
+        <div style="display:flex;gap:4px;margin-top:5px;justify-content:flex-end">
+          ${o.status === "ACTIVE"
+            ? `<button data-slicer-action="pause" data-id="${o.id}" style="padding:2px 7px;font-size:11px">Pause</button>`
+            : `<button data-slicer-action="resume" data-id="${o.id}" style="padding:2px 7px;font-size:11px">Resume</button>`}
+          <button data-slicer-action="cancel" data-id="${o.id}" class="sell" style="padding:2px 7px;font-size:11px">Cancel</button>
+        </div>` : "";
       return `
         <div style="padding:6px;background:var(--panel);border:1px solid var(--border);border-radius:6px;margin-bottom:5px">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px">
@@ -1346,6 +1458,7 @@ async function refreshSlicer() {
             <span>Filled: ${o.filled_qty.toLocaleString()} / ${o.total_qty.toLocaleString()} ${esc(sym)} (${pct}%)</span>
             <span>VWAP: $${fmt(o.avg_fill_price || o.benchmark_touch_price)}</span>
           </div>
+          ${ctrlBtns}
         </div>
       `;
     }).join("");
@@ -1357,9 +1470,11 @@ async function launchSlicer() {
   const side = $("slicerSide").value;
   const total_qty = Number($("slicerTotalQty").value || 0);
   const slice_qty = Number($("slicerSliceQty").value || 0);
+  const limit_price = Number($("slicerLimitPrice") ? ($("slicerLimitPrice").value || 0) : 0);
+  const interval_ms = Number($("slicerIntervalMs") ? ($("slicerIntervalMs").value || 1000) : 1000);
   if (!total_qty || total_qty <= 0) return;
   try {
-    await post("/api/slicer/submit", {strategy, side, total_qty, slice_qty, limit_price: 0.0});
+    await post("/api/slicer/submit", {strategy, side, total_qty, slice_qty, limit_price, interval_ms});
     await post("/api/slicer/tick", {});
     await tick();
     await refreshSlicer();
@@ -1367,6 +1482,20 @@ async function launchSlicer() {
     alert("Slicer launch error: " + e.message);
   }
 }
+
+$("slicerOrders").addEventListener("click", async e => {
+  const btn = e.target.closest("button[data-slicer-action]");
+  if (!btn) return;
+  const action = btn.dataset.slicerAction;
+  const parent_id = Number(btn.dataset.id);
+  try {
+    await post("/api/slicer/" + action, {parent_id});
+    await tick();
+    await refreshSlicer();
+  } catch (err) {
+    alert("Slicer " + action + " error: " + err.message);
+  }
+});
 
 async function triggerFlashCrash() {
   try {
@@ -1383,6 +1512,30 @@ async function triggerLayeringAttack() {
     await tick();
   } catch (e) {
     alert("Layering attack error: " + e.message);
+  }
+}
+
+async function triggerQuoteStuffing() {
+  try {
+    await post("/api/scenario/quote-stuffing", {});
+    await tick();
+  } catch (e) {
+    alert("Quote stuffing error: " + e.message);
+  }
+}
+
+async function exportSessionFeed() {
+  try {
+    const r = await fetch(API + "/api/export/feed");
+    const txt = await r.text();
+    const blob = new Blob([txt], {type: "text/plain;charset=utf-8"});
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = (currentSymbol || "session") + "_feed.txt";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  } catch (e) {
+    alert("Export feed error: " + e.message);
   }
 }
 
@@ -1449,6 +1602,7 @@ $("cancelBtn").onclick = cancelOrder;
 $("modifyBtn").onclick = modifyOrder;
 $("feedBtn").onclick = applyFeed;
 $("demoBtn").onclick = loadDemo;
+if ($("exportFeedBtn")) $("exportFeedBtn").onclick = exportSessionFeed;
 $("resetBtn").onclick = resetBook;
 $("replayBtn").onclick = verifyReplay;
 $("refreshBtn").onclick = tick;
@@ -1456,6 +1610,7 @@ $("simBtn").onclick = runSimulator;
 $("slicerLaunchBtn").onclick = launchSlicer;
 $("scenarioFlashCrash").onclick = triggerFlashCrash;
 $("scenarioLayering").onclick = triggerLayeringAttack;
+if ($("scenarioStuffing")) $("scenarioStuffing").onclick = triggerQuoteStuffing;
 $("mmStart").onclick = () => mmAction("/api/mm/start", "market maker started");
 $("mmStop").onclick = () => mmAction("/api/mm/stop", "market maker stopped");
 $("mmStep").onclick = () => mmAction("/api/mm/tick", "quote refresh");

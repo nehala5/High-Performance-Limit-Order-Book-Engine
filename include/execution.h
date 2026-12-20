@@ -22,6 +22,7 @@ enum class RejectReason : uint8_t {
     PRICE_NOT_FINITE     = 3,
     OFF_TICK             = 4,
     DUPLICATE_ORDER_ID   = 5,
+    POST_ONLY_WOULD_CROSS = 6,
 };
 
 inline const char* reason_name(RejectReason r) {
@@ -31,7 +32,8 @@ inline const char* reason_name(RejectReason r) {
         case RejectReason::PRICE_NOT_POSITIVE:   return "price must be positive";
         case RejectReason::PRICE_NOT_FINITE:     return "price must be finite";
         case RejectReason::OFF_TICK:             return "price is not a multiple of the tick size";
-        case RejectReason::DUPLICATE_ORDER_ID:   return "order id is already in use";
+        case RejectReason::DUPLICATE_ORDER_ID:    return "order id is already in use";
+        case RejectReason::POST_ONLY_WOULD_CROSS: return "post-only order would cross the book";
     }
     return "unknown";
 }
@@ -44,6 +46,7 @@ struct ExecutionReport {
     SeqNum       seq           = 0;
     OrderStatus  status        = OrderStatus::REJECTED;
     OrderType    type          = OrderType::LIMIT;
+    TimeInForce  tif           = TimeInForce::GTC;
     Quantity     requested_qty = 0;
     Quantity     filled_qty    = 0;
     Quantity     leaves_qty    = 0;   // still working

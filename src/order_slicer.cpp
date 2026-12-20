@@ -7,6 +7,8 @@ const char* slice_strategy_name(SliceStrategy s) {
         case SliceStrategy::ICEBERG:        return "ICEBERG";
         case SliceStrategy::TWAP:           return "TWAP";
         case SliceStrategy::ADAPTIVE_DEPTH: return "ADAPTIVE_DEPTH";
+        case SliceStrategy::POV:            return "POV";
+        case SliceStrategy::VWAP:           return "VWAP";
     }
     return "UNKNOWN";
 }
@@ -47,6 +49,25 @@ OrderId OrderSlicer::allocate_child_id() {
     return static_cast<OrderId>(next_child_id_++);
 }
 
+void OrderSlicer::emit_child_slice(ParentOrder& p, Quantity slice, uint64_t now_us,
+                                   std::vector<ChildOrderAction>& actions) {
+    if (slice == 0) return;
+    OrderId cid = allocate_child_id();
+    ChildOrderAction a;
+    a.action = (p.limit_price > 0.0 ? ChildActionType::ADD_LIMIT : ChildActionType::ADD_MARKET);
+    a.parent_id = p.id;
+    a.child_id = cid;
+    a.side = p.side;
+    a.price = p.limit_price;
+    a.qty = slice;
+    actions.push_back(a);
+
+    p.active_children[cid] = slice;
+    p.working_qty += slice;
+    p.last_action_us = now_us;
+    child_to_parent_[cid] = p.id;
+}
+
 uint64_t OrderSlicer::submit_parent(ParentOrder order) {
     if (order.id == 0) {
         order.id = next_parent_id_++;
@@ -79,45 +100,13 @@ std::vector<ChildOrderAction> OrderSlicer::on_timer(uint64_t now_us, const Liqui
         // 1. Iceberg Strategy: Post next slice only when previous child slice is filled
         if (p.strategy == SliceStrategy::ICEBERG) {
             if (p.active_children.empty()) {
-                Quantity slice = std::min(p.slice_qty, unallocated);
-                if (slice > 0) {
-                    OrderId cid = allocate_child_id();
-                    ChildOrderAction a;
-                    a.action = (p.limit_price > 0.0 ? ChildActionType::ADD_LIMIT : ChildActionType::ADD_MARKET);
-                    a.parent_id = p.id;
-                    a.child_id = cid;
-                    a.side = p.side;
-                    a.price = p.limit_price;
-                    a.qty = slice;
-                    actions.push_back(a);
-
-                    p.active_children[cid] = slice;
-                    p.working_qty += slice;
-                    p.last_action_us = now_us;
-                    child_to_parent_[cid] = p.id;
-                }
+                emit_child_slice(p, std::min(p.slice_qty, unallocated), now_us, actions);
             }
         }
         // 2. TWAP Strategy: Emit child slice every interval_us
         else if (p.strategy == SliceStrategy::TWAP) {
             if (p.last_action_us == 0 || now_us - p.last_action_us >= p.interval_us) {
-                Quantity slice = std::min(p.slice_qty, unallocated);
-                if (slice > 0) {
-                    OrderId cid = allocate_child_id();
-                    ChildOrderAction a;
-                    a.action = (p.limit_price > 0.0 ? ChildActionType::ADD_LIMIT : ChildActionType::ADD_MARKET);
-                    a.parent_id = p.id;
-                    a.child_id = cid;
-                    a.side = p.side;
-                    a.price = p.limit_price;
-                    a.qty = slice;
-                    actions.push_back(a);
-
-                    p.active_children[cid] = slice;
-                    p.working_qty += slice;
-                    p.last_action_us = now_us;
-                    child_to_parent_[cid] = p.id;
-                }
+                emit_child_slice(p, std::min(p.slice_qty, unallocated), now_us, actions);
             }
         }
         // 3. Adaptive Depth Strategy: Check liquidity regime!
@@ -142,27 +131,39 @@ std::vector<ChildOrderAction> OrderSlicer::on_timer(uint64_t now_us, const Liqui
                 Quantity safe_slice = std::max<Quantity>(10, liq.depth_near_mid / 10);
                 safe_slice = std::min(safe_slice, p.slice_qty);
                 safe_slice = std::min(safe_slice, unallocated);
-
-                if (safe_slice > 0) {
-                    OrderId cid = allocate_child_id();
-                    ChildOrderAction a;
-                    a.action = (p.limit_price > 0.0 ? ChildActionType::ADD_LIMIT : ChildActionType::ADD_MARKET);
-                    a.parent_id = p.id;
-                    a.child_id = cid;
-                    a.side = p.side;
-                    a.price = p.limit_price;
-                    a.qty = safe_slice;
-                    actions.push_back(a);
-
-                    p.active_children[cid] = safe_slice;
-                    p.working_qty += safe_slice;
-                    p.last_action_us = now_us;
-                    child_to_parent_[cid] = p.id;
-                }
+                emit_child_slice(p, safe_slice, now_us, actions);
+            }
+        }
+        // 4. POV (Percentage of Volume): Scale child slice to observed tape volume
+        else if (p.strategy == SliceStrategy::POV) {
+            if (p.last_action_us == 0 || now_us - p.last_action_us >= p.interval_us) {
+                double rate = std::clamp(p.pov_rate, 0.01, 0.50);
+                Quantity target = (market_volume_window_ > 0)
+                    ? std::max<Quantity>(1, static_cast<Quantity>(market_volume_window_ * rate))
+                    : std::min<Quantity>(p.slice_qty, std::max<Quantity>(10, p.total_qty / 10));
+                Quantity slice = std::min({target, p.slice_qty, unallocated});
+                emit_child_slice(p, slice, now_us, actions);
+            }
+        }
+        // 5. VWAP (Volume-Weighted Average Price): U-shaped intraday bucket schedule
+        else if (p.strategy == SliceStrategy::VWAP) {
+            if (p.last_action_us == 0 || now_us - p.last_action_us >= p.interval_us) {
+                uint64_t buckets = std::max<uint64_t>(2, p.vwap_buckets);
+                uint64_t step = p.vwap_step % buckets;
+                // U-shaped weight: higher at open/close (1.5x), lighter in mid-session (0.75x)
+                double norm = (buckets > 1)
+                    ? std::abs(2.0 * static_cast<double>(step) / static_cast<double>(buckets - 1) - 1.0)
+                    : 1.0;
+                double weight = 0.75 + 0.75 * norm;
+                Quantity weighted = std::max<Quantity>(1, static_cast<Quantity>(p.slice_qty * weight));
+                Quantity slice = std::min(weighted, unallocated);
+                emit_child_slice(p, slice, now_us, actions);
+                ++p.vwap_step;
             }
         }
     }
 
+    market_volume_window_ = 0;
     return actions;
 }
 

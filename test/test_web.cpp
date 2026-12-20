@@ -325,7 +325,104 @@ int main() {
         CHECK(v["market_maker"]["config"]["base_size"].as_number() == 4);
     }
 
-    // 13. Routing errors are reported, not mishandled.
+    // 13. Execution Advisor, Smart Order Slicer (submit/pause/resume/cancel),
+    //     Scenarios, and NL Summarizer endpoints.
+    {
+        Reply reg = http_call(port, "GET", "/api/advisor/regime");
+        CHECK(reg.status == 200);
+        bool ok = false;
+        json::Value v = json::parse(reg.body, &ok);
+        CHECK(ok);
+        CHECK(!v["regime"].as_string().empty());
+
+        Reply est = http_call(port, "POST", "/api/advisor/estimate",
+            "{\"side\":\"BUY\",\"qty\":50}");
+        CHECK(est.status == 200);
+        v = json::parse(est.body, &ok);
+        CHECK(ok);
+        CHECK(v["requested_qty"].as_number() == 50);
+
+        Reply sub = http_call(port, "POST", "/api/slicer/submit",
+            "{\"strategy\":\"TWAP\",\"side\":\"BUY\",\"total_qty\":500,\"slice_qty\":100,\"limit_price\":0,\"interval_ms\":1000}");
+        CHECK(sub.status == 200);
+        v = json::parse(sub.body, &ok);
+        CHECK(ok);
+        long long pid = static_cast<long long>(v["parent_id"].as_number());
+        CHECK(pid >= 1);
+
+        std::string pid_body = "{\"parent_id\":" + std::to_string(pid) + "}";
+        Reply pause_r = http_call(port, "POST", "/api/slicer/pause", pid_body);
+        CHECK(pause_r.status == 200);
+        v = json::parse(pause_r.body, &ok);
+        CHECK(ok);
+        CHECK(v["ok"].as_bool() == true);
+
+        Reply resume_r = http_call(port, "POST", "/api/slicer/resume", pid_body);
+        CHECK(resume_r.status == 200);
+        v = json::parse(resume_r.body, &ok);
+        CHECK(ok);
+        CHECK(v["ok"].as_bool() == true);
+
+        Reply cancel_r = http_call(port, "POST", "/api/slicer/cancel", pid_body);
+        CHECK(cancel_r.status == 200);
+        v = json::parse(cancel_r.body, &ok);
+        CHECK(ok);
+        CHECK(v["ok"].as_bool() == true);
+
+        // Layering attack scenario should trigger anomaly alert + NL explanation
+        Reply lay = http_call(port, "POST", "/api/scenario/layering-attack", "{}");
+        CHECK(lay.status == 200);
+
+        Reply sum = http_call(port, "GET", "/api/summary?style=Technical");
+        CHECK(sum.status == 200);
+        v = json::parse(sum.body, &ok);
+        CHECK(ok);
+        CHECK(!v["text"].as_string().empty());
+        CHECK(v["style"].as_string() == "Technical");
+        CHECK(v["renderer"].as_string() == "TemplateRenderer");
+        CHECK(v["alert_explanations"].arr.size() >= 1);
+
+        Reply rep = http_call(port, "GET", "/api/summary/report?style=Concise");
+        CHECK(rep.status == 200);
+        v = json::parse(rep.body, &ok);
+        CHECK(ok);
+        CHECK(contains(v["text"].as_string(), "Session Report"));
+
+        // TIF & STP via Web API
+        Reply stp = http_call(port, "POST", "/api/stp", "{\"policy\":\"CANCEL_NEWEST\"}");
+        CHECK(stp.status == 200);
+        v = json::parse(stp.body, &ok);
+        CHECK(ok);
+        CHECK(v["policy"].as_string() == "CANCEL_NEWEST");
+
+        Reply rst = http_call(port, "POST", "/api/reset", "{\"symbol\":\"AAPL\",\"tick\":0.01}");
+        CHECK(rst.status == 200);
+        Reply s1 = http_call(port, "POST", "/api/order",
+            "{\"side\":\"SELL\",\"type\":\"LIMIT\",\"price\":100.00,\"qty\":10,\"tif\":\"POST_ONLY\",\"participant_id\":77}");
+        CHECK(s1.status == 200);
+        Reply b1 = http_call(port, "POST", "/api/order",
+            "{\"side\":\"BUY\",\"type\":\"LIMIT\",\"price\":100.00,\"qty\":10,\"tif\":\"POST_ONLY\",\"participant_id\":88}");
+        CHECK(b1.status == 200);
+        v = json::parse(b1.body, &ok);
+        CHECK(ok);
+        CHECK(v["outcomes"].arr[0]["applied"].as_bool() == false);
+
+        // Rolling summary window mark, Quote Stuffing scenario, and Feed export
+        Reply mark = http_call(port, "POST", "/api/summary/mark", "{}");
+        CHECK(mark.status == 200);
+        v = json::parse(mark.body, &ok);
+        CHECK(ok);
+        CHECK(v["ok"].as_bool() == true);
+
+        Reply qs = http_call(port, "POST", "/api/scenario/quote-stuffing", "{}");
+        CHECK(qs.status == 200);
+
+        Reply exp = http_call(port, "GET", "/api/export/feed");
+        CHECK(exp.status == 200);
+        CHECK(contains(exp.body, "ADD BUY LIMIT"));
+    }
+
+    // 14. Routing errors are reported, not mishandled.
     {
         Reply miss = http_call(port, "GET", "/api/nope");
         CHECK(miss.status == 404);

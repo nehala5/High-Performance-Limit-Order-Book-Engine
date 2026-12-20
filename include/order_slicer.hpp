@@ -20,7 +20,9 @@
 enum class SliceStrategy : uint8_t {
     ICEBERG = 0,         // Shows a small visible peak, replenishing on fill
     TWAP = 1,            // Time-Weighted Average Price (evenly spaced slices)
-    ADAPTIVE_DEPTH = 2   // Dynamically scales slice size to available book depth
+    ADAPTIVE_DEPTH = 2,  // Dynamically scales slice size to available book depth
+    POV = 3,             // Percentage of Volume (scales to recent tape volume)
+    VWAP = 4             // Volume-Weighted Average Price (U-shaped bucket schedule)
 };
 
 const char* slice_strategy_name(SliceStrategy s);
@@ -62,6 +64,9 @@ struct ParentOrder {
     Quantity slice_qty = 50; // visible display qty or slice size
     uint64_t interval_us = 1000000; // 1s default interval for TWAP
     uint64_t last_action_us = 0;
+    double   pov_rate = 0.15;       // POV target participation rate (15% default)
+    uint64_t vwap_buckets = 6;      // VWAP schedule bucket count
+    uint64_t vwap_step = 0;         // current VWAP bucket index
     ParentOrderStatus status = ParentOrderStatus::ACTIVE;
 
     double avg_fill_price = 0.0;
@@ -91,6 +96,9 @@ public:
     // Periodic evaluation loop: inspects market liquidity and returns actions to take
     std::vector<ChildOrderAction> on_timer(uint64_t now_us, const LiquidityAssessment& liq);
 
+    // Record observed tape volume for POV participation sizing
+    void record_market_volume(Quantity vol) { market_volume_window_ += vol; }
+
     // Account for executions of child orders
     void on_fill(OrderId child_id, Quantity filled_qty, Price fill_price);
 
@@ -109,8 +117,11 @@ public:
 private:
     uint64_t next_parent_id_ = 1;
     uint64_t next_child_id_ = 800000ULL;
+    Quantity market_volume_window_ = 0;
     std::unordered_map<uint64_t, ParentOrder> parents_;
     std::unordered_map<OrderId, uint64_t> child_to_parent_; // child_id -> parent_id
 
     OrderId allocate_child_id();
+    void emit_child_slice(ParentOrder& p, Quantity slice, uint64_t now_us,
+                          std::vector<ChildOrderAction>& actions);
 };

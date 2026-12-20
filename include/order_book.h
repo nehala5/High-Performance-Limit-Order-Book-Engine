@@ -19,10 +19,13 @@ class OrderBook {
 public:
     // `tick_size` of 0 disables tick validation. Any other value requires limit
     // prices to sit on the grid.
-    explicit OrderBook(std::string symbol, Price tick_size = 0.0);
+    explicit OrderBook(std::string symbol, Price tick_size = 0.0,
+                       SelfTradePolicy stp = SelfTradePolicy::NONE);
 
     const std::string& symbol() const;
     Price tick_size() const;
+    SelfTradePolicy self_trade_policy() const { return stp_; }
+    void set_self_trade_policy(SelfTradePolicy stp) { stp_ = stp; }
 
     // --- Operations -------------------------------------------------------
     // Each returns an ExecutionReport: what actually traded, at what price,
@@ -31,9 +34,13 @@ public:
     // `requested_id` of 0 means "assign the next one". A non-zero id is used
     // verbatim and rejected if already taken, which makes retries idempotent.
     ExecutionReport add_limit_order(OrderSide side, Price price, Quantity qty,
-                                    OrderId requested_id = 0);
+                                    OrderId requested_id = 0,
+                                    TimeInForce tif = TimeInForce::GTC,
+                                    ParticipantId participant_id = 0);
     ExecutionReport add_market_order(OrderSide side, Quantity qty,
-                                     OrderId requested_id = 0);
+                                     OrderId requested_id = 0,
+                                     TimeInForce tif = TimeInForce::IOC,
+                                     ParticipantId participant_id = 0);
 
     bool cancel_order(OrderId id);
 
@@ -103,6 +110,7 @@ private:
 
     std::string symbol_;
     Price       tick_size_;
+    SelfTradePolicy stp_ = SelfTradePolicy::NONE;
     OrderId next_order_id_;
     uint64_t next_trade_id_;
     SeqNum  next_seq_;
@@ -120,7 +128,10 @@ private:
     static const std::vector<OrderTransition> empty_history_;
 
     bool price_crosses(OrderSide side, Price incoming, Price resting) const;
-    std::vector<Trade> match_order(Order& incoming, SeqNum seq);
+    bool would_cross(OrderSide side, Price price) const;
+    bool can_fill_completely(OrderSide side, OrderType type, Price price,
+                             Quantity qty, ParticipantId pid) const;
+    std::vector<Trade> match_order(Order& incoming, SeqNum seq, bool& stp_cancelled);
 
     // Validation gate for anything that carries a price.
     bool price_is_valid(Price price, RejectReason& why) const;
@@ -135,7 +146,9 @@ private:
     void update_order_status(Order& order, Quantity fill_qty, SeqNum seq);
 
     ExecutionReport reject_order(OrderId id, SeqNum seq, OrderSide side, OrderType type,
-                                 Price price, Quantity qty, RejectReason why, Timestamp ts);
+                                 Price price, Quantity qty, RejectReason why, Timestamp ts,
+                                 TimeInForce tif = TimeInForce::GTC,
+                                 ParticipantId pid = 0);
 
     // Aggregated quantity resting at `price` on `side`.
     Quantity level_qty(OrderSide side, Price price) const;
@@ -145,4 +158,5 @@ private:
 // is deterministic, so the result is identical to the book that produced the
 // log -- same order ids, same queue order, same depth.
 OrderBook replay(std::string symbol, const std::vector<OrderCommand>& commands,
-                 Price tick_size = 0.0);
+                 Price tick_size = 0.0,
+                 SelfTradePolicy stp = SelfTradePolicy::NONE);

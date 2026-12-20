@@ -9,6 +9,19 @@ enum class OrderSide : uint8_t { BUY = 0, SELL = 1 };
 
 enum class OrderType : uint8_t { LIMIT = 0, MARKET = 1 };
 
+enum class TimeInForce : uint8_t {
+    GTC       = 0,  // Good-Til-Cancelled (default)
+    IOC       = 1,  // Immediate-or-Cancel: fill available, cancel remainder
+    FOK       = 2,  // Fill-or-Kill: fill entire qty immediately or cancel
+    POST_ONLY = 3   // Maker-only: reject if it would immediately cross
+};
+
+enum class SelfTradePolicy : uint8_t {
+    NONE          = 0,  // Allow self-trades (default)
+    CANCEL_NEWEST = 1,  // Cancel incoming aggressor order on self-match
+    CANCEL_OLDEST = 2   // Cancel resting order on self-match and continue
+};
+
 //   NEW -> OPEN -> PARTIALLY_FILLED -> FILLED
 //              \-> CANCELLED
 //   NEW -> REJECTED
@@ -24,11 +37,12 @@ enum class OrderStatus : uint8_t {
     REJECTED         = 5
 };
 
-using OrderId   = uint64_t;
-using Price     = double;
-using Quantity  = uint64_t;
-using SeqNum    = uint64_t;
-using Timestamp = std::chrono::steady_clock::time_point;
+using OrderId       = uint64_t;
+using ParticipantId = uint64_t;  // 0 = anonymous / unspecified
+using Price         = double;
+using Quantity      = uint64_t;
+using SeqNum        = uint64_t;
+using Timestamp     = std::chrono::steady_clock::time_point;
 
 constexpr bool is_terminal(OrderStatus s) {
     return s == OrderStatus::FILLED || s == OrderStatus::CANCELLED ||
@@ -55,6 +69,8 @@ constexpr bool can_transition_to(OrderStatus from, OrderStatus to) {
 }
 
 const char* status_name(OrderStatus s);
+const char* tif_name(TimeInForce tif);
+const char* stp_name(SelfTradePolicy p);
 
 // One recorded step in an order's life.
 struct OrderTransition {
@@ -66,15 +82,17 @@ struct OrderTransition {
 };
 
 struct Order {
-    OrderId     id;
-    SeqNum      seq;
-    OrderSide   side;
-    OrderType   type;
-    OrderStatus status;
-    Price       price;
-    Quantity    qty;
-    Quantity    filled_qty;
-    Timestamp   timestamp;
+    OrderId       id;
+    SeqNum        seq;
+    OrderSide     side;
+    OrderType     type;
+    OrderStatus   status;
+    Price         price;
+    Quantity      qty;
+    Quantity      filled_qty;
+    Timestamp     timestamp;
+    TimeInForce   tif            = TimeInForce::GTC;
+    ParticipantId participant_id = 0;
 
     Quantity remaining() const { return qty - filled_qty; }
     bool is_fully_filled() const { return filled_qty >= qty; }
@@ -96,7 +114,9 @@ struct Order {
     // Occupies a slot in a price level queue. Market orders never rest, so an
     // unsatisfied market order is working but not resting.
     bool is_resting() const {
-        return is_working() && type == OrderType::LIMIT && remaining() > 0;
+        return is_working() && type == OrderType::LIMIT &&
+               tif != TimeInForce::IOC && tif != TimeInForce::FOK &&
+               remaining() > 0;
     }
 
     bool can_transition_to(OrderStatus to) const { return ::can_transition_to(status, to); }
@@ -111,4 +131,5 @@ struct Order {
     std::string side_str() const { return side == OrderSide::BUY ? "BUY" : "SELL"; }
     std::string type_str() const { return type == OrderType::LIMIT ? "LIMIT" : "MARKET"; }
     std::string status_str() const { return status_name(status); }
+    std::string tif_str() const { return tif_name(tif); }
 };

@@ -155,6 +155,48 @@ void test_parent_cancellation() {
     CHECK(p_cancelled->status == ParentOrderStatus::CANCELLED);
 }
 
+void test_pov_and_vwap_slicing() {
+    // POV scales child slice to recorded market volume
+    {
+        OrderSlicer slicer;
+        ParentOrder p;
+        p.strategy = SliceStrategy::POV;
+        p.side = OrderSide::BUY;
+        p.total_qty = 1000;
+        p.slice_qty = 300;
+        p.pov_rate = 0.20;
+        p.interval_us = 1000;
+        slicer.submit_parent(p);
+
+        LiquidityAssessment liq;
+        liq.regime = LiquidityRegime::DEEP;
+        slicer.record_market_volume(1000); // 20% of 1000 = 200
+        auto a1 = slicer.on_timer(1000, liq);
+        CHECK(a1.size() == 1);
+        CHECK(a1[0].qty == 200);
+    }
+
+    // VWAP emits U-shaped weighted slices (larger at start/end, smaller in middle)
+    {
+        OrderSlicer slicer;
+        ParentOrder p;
+        p.strategy = SliceStrategy::VWAP;
+        p.side = OrderSide::SELL;
+        p.total_qty = 1000;
+        p.slice_qty = 100;
+        p.vwap_buckets = 4;
+        p.interval_us = 1000;
+        slicer.submit_parent(p);
+
+        LiquidityAssessment liq;
+        liq.regime = LiquidityRegime::DEEP;
+        auto a0 = slicer.on_timer(1000, liq); // bucket 0: norm=1.0 -> weight=1.5 -> 150
+        auto a1 = slicer.on_timer(2000, liq); // bucket 1: norm=0.33 -> weight=1.0 -> 100
+        CHECK(a0.size() == 1 && a1.size() == 1);
+        CHECK(a0[0].qty > a1[0].qty);
+    }
+}
+
 int main() {
     std::cout << "Running Order Slicer unit tests...\n";
 
@@ -162,6 +204,7 @@ int main() {
     test_twap_slicing();
     test_adaptive_depth_slicing();
     test_parent_cancellation();
+    test_pov_and_vwap_slicing();
 
     if (failures == 0) {
         std::cout << "All Order Slicer tests passed successfully!\n";

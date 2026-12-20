@@ -25,8 +25,10 @@ struct OrderCommand {
     Quantity    new_qty       = 0;     // MODIFY
     Price       new_price     = 0.0;   // MODIFY
     bool        has_new_price = false; // MODIFY
-    SeqNum      seq           = 0;
-    Timestamp   timestamp{};
+    SeqNum        seq            = 0;
+    Timestamp     timestamp{};
+    TimeInForce   tif            = TimeInForce::GTC;
+    ParticipantId participant_id = 0;
 };
 
 struct CommandLog {

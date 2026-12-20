@@ -1004,6 +1004,80 @@ void test_replay_preserves_tick_size_and_rejections() {
     CHECK(rebuilt.trades().size() == book.trades().size());
 }
 
+void test_ioc_fok_and_post_only() {
+    OrderBook book("T", 0.01);
+    book.add_limit_order(OrderSide::SELL, 100.00, 10);
+    book.add_limit_order(OrderSide::SELL, 101.00, 10);
+
+    // POST_ONLY that would cross is rejected without touching the book
+    auto po_cross = book.add_limit_order(OrderSide::BUY, 100.00, 5, 0, TimeInForce::POST_ONLY);
+    CHECK(po_cross.rejected());
+    CHECK(po_cross.reject_code == RejectReason::POST_ONLY_WOULD_CROSS);
+    CHECK(book.trades().empty());
+
+    // POST_ONLY that does not cross rests normally
+    auto po_rest = book.add_limit_order(OrderSide::BUY, 99.90, 5, 0, TimeInForce::POST_ONLY);
+    CHECK(po_rest.accepted());
+    CHECK(po_rest.status == OrderStatus::OPEN);
+    CHECK(book.best_bid() == 99.90);
+
+    // FOK that cannot be completely filled is cancelled with 0 fills
+    auto fok_fail = book.add_limit_order(OrderSide::BUY, 100.00, 15, 0, TimeInForce::FOK);
+    CHECK(fok_fail.status == OrderStatus::CANCELLED);
+    CHECK(fok_fail.filled_qty == 0);
+    CHECK(fok_fail.leaves_qty == 0);
+    CHECK(book.trades().empty());
+
+    // FOK that can be completely filled executes in full
+    auto fok_ok = book.add_limit_order(OrderSide::BUY, 100.00, 10, 0, TimeInForce::FOK);
+    CHECK(fok_ok.status == OrderStatus::FILLED);
+    CHECK(fok_ok.filled_qty == 10);
+    CHECK(fok_ok.leaves_qty == 0);
+
+    // IOC fills available liquidity and cancels remainder without resting
+    auto ioc = book.add_limit_order(OrderSide::BUY, 101.00, 25, 0, TimeInForce::IOC);
+    CHECK(ioc.status == OrderStatus::CANCELLED);
+    CHECK(ioc.filled_qty == 10);
+    CHECK(ioc.leaves_qty == 0);
+    CHECK(book.ask_levels() == 0);
+    CHECK(book.best_bid() == 99.90);
+    CHECK_VALID(book);
+}
+
+void test_self_trade_prevention_and_replay() {
+    // CANCEL_NEWEST: incoming order stops before matching same participant
+    {
+        OrderBook book("STP1", 0.01, SelfTradePolicy::CANCEL_NEWEST);
+        book.add_limit_order(OrderSide::SELL, 100.00, 10, 1, TimeInForce::GTC, 42);
+        auto r = book.add_limit_order(OrderSide::BUY, 100.00, 10, 2, TimeInForce::GTC, 42);
+        CHECK(r.status == OrderStatus::CANCELLED);
+        CHECK(r.filled_qty == 0);
+        CHECK(book.trades().empty());
+        CHECK(book.get_order(1)->status == OrderStatus::OPEN);
+        CHECK_VALID(book);
+    }
+
+    // CANCEL_OLDEST: resting self-order is cancelled, matches next participant
+    {
+        OrderBook book("STP2", 0.01, SelfTradePolicy::CANCEL_OLDEST);
+        book.add_limit_order(OrderSide::SELL, 100.00, 10, 1, TimeInForce::GTC, 42);
+        book.add_limit_order(OrderSide::SELL, 100.00, 10, 2, TimeInForce::GTC, 99);
+        auto r = book.add_limit_order(OrderSide::BUY, 100.00, 10, 3, TimeInForce::GTC, 42);
+        CHECK(r.status == OrderStatus::FILLED);
+        CHECK(r.filled_qty == 10);
+        CHECK(r.fills.size() == 1);
+        CHECK(r.fills[0].resting_id == 2);
+        CHECK(book.get_order(1)->status == OrderStatus::CANCELLED);
+        CHECK_VALID(book);
+
+        OrderBook rebuilt = replay("STP2", book.command_log().all(), 0.01, SelfTradePolicy::CANCEL_OLDEST);
+        CHECK(rebuilt.total_orders() == book.total_orders());
+        CHECK(rebuilt.total_volume() == book.total_volume());
+        CHECK(rebuilt.get_order(1)->status == OrderStatus::CANCELLED);
+        CHECK_VALID(rebuilt);
+    }
+}
+
 int main() {
     test_price_time_priority();
     test_stop_when_no_cross();
@@ -1038,6 +1112,8 @@ int main() {
     test_replay_preserves_tick_size_and_rejections();
     test_replay_reconstructs_identical_book();
     test_invariants_hold_under_random_stream();
+    test_ioc_fok_and_post_only();
+    test_self_trade_prevention_and_replay();
 
     if (failures == 0) {
         std::cout << "All tests passed\n";

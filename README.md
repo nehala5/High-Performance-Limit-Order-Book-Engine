@@ -25,7 +25,11 @@ A C++17 core model of a matching-engine order book with price-time priority. Bui
 - **Anomaly / Spoofing Detection** — large-order, rapid-cancellation, repetition, layering and price-manipulation rules over the order stream, with an explainable anomaly score
 - **Invariant Checker** — `validate()` asserts the book is always internally consistent and never crossed
 - **Event Stream** — typed event log (`OrderAdded`, `OrderFilled`, `OrderCancelled`, `OrderModified`, `OrderRejected`, `Trade`) for audit trail
-- **Web UI** — a browser dashboard over the live engine: depth ladder, order ticket, feed console, trade/order/event tables, and the analytics, microstructure and anomaly panels, all served by an in-tree HTTP server with no external dependencies
+- **Adaptive Market Maker** — automated two-sided quoting with inventory skew, volatility/imbalance/spoof-aware spread widening, and risk limits / kill switch
+- **Execution Safety & Liquidity Advisor** — classifies market liquidity regimes (`DEEP`, `MODERATE`, `SHALLOW`, `ASYMMETRIC`, `DEPLETED`), detects liquidity voids, and simulates pre-trade slippage & book-walk impact
+- **Smart Order Slicer** — algorithmic parent-order execution (`ICEBERG`, `TWAP`, `ADAPTIVE_DEPTH`) with pause, resume, cancel, optional limit price, and live fill tracking
+- **NL Market Summarizer** — deterministic fact extraction + template/LLM-guarded prose summaries (`Concise` / `Detailed` / `Technical`), hedged surveillance alert explanations, and Markdown session reports
+- **Web UI** — a browser dashboard over the live engine: depth ladder, order ticket, feed console, market maker controls, execution advisor & slippage simulator, smart order slicer, scenario triggers, trade/order/event tables, and the analytics, microstructure, anomaly, and NL summary panels, all served by an in-tree HTTP server with no external dependencies
 
 ## Structure
 
@@ -129,6 +133,24 @@ All endpoints are JSON; the server is exact-path routed and thread-per-connectio
 | `POST` | `/api/feed` | `{text}` — a whole feed blob |
 | `POST` | `/api/reset` | `{symbol,tick}` — start a fresh session |
 | `POST` | `/api/replay` | reconstruction check |
+| `GET`  | `/api/mm` | market maker status, config, quotes, and inventory/PnL history |
+| `POST` | `/api/mm/start` | start automated quoting |
+| `POST` | `/api/mm/stop` | stop automated quoting and withdraw quotes |
+| `POST` | `/api/mm/tick` | advance market maker quote cycle |
+| `POST` | `/api/mm/reset` | reset market maker state |
+| `POST` | `/api/mm/config` | update market maker parameters |
+| `GET`  | `/api/advisor/regime` | current liquidity regime assessment |
+| `POST` | `/api/advisor/estimate` | `{side,qty}` — pre-trade slippage & book-walk simulation |
+| `GET`  | `/api/slicer/orders` | active and historical parent sliced orders |
+| `POST` | `/api/slicer/submit` | `{strategy,side,total_qty,slice_qty,limit_price?,interval_ms?}` — launch parent order |
+| `POST` | `/api/slicer/pause` | `{parent_id}` — pause active parent order |
+| `POST` | `/api/slicer/resume` | `{parent_id}` — resume paused parent order |
+| `POST` | `/api/slicer/cancel` | `{parent_id}` — cancel parent order and resting child slices |
+| `POST` | `/api/slicer/tick` | evaluate slicer timer and emit child slices |
+| `POST` | `/api/scenario/flash-crash` | simulate liquidity drain + market sell crash |
+| `POST` | `/api/scenario/layering-attack` | simulate layered spoofing + rapid cancel |
+| `GET`/`POST` | `/api/summary` | `{style?}` / `?style=Concise\|Detailed\|Technical` — NL summary, facts, alert explanations |
+| `GET`/`POST` | `/api/summary/report` | `{style?}` / `?style=...` — structured Markdown session report |
 
 The API is unauthenticated and binds `0.0.0.0`; it is a development dashboard,
 not a hardened service. Bind it behind a firewall or add a token before putting

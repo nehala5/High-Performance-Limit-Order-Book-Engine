@@ -33,9 +33,11 @@ inline const char* feed_type_name(FeedEventType t) {
 struct FeedEvent {
     FeedEventType type = FeedEventType::NONE;
 
-    OrderSide side;                        // ADD
-    OrderType order_type = OrderType::LIMIT;
-    Price     price      = 0.0;           // ADD (LIMIT only)
+    OrderSide     side;                        // ADD
+    OrderType     order_type     = OrderType::LIMIT;
+    TimeInForce   tif            = TimeInForce::GTC;
+    ParticipantId participant_id = 0;
+    Price         price          = 0.0;        // ADD (LIMIT only)
     Quantity  qty        = 0;              // ADD
     OrderId   order_id   = 0;              // ADD, CANCEL, MODIFY
 
